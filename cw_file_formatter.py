@@ -1,6 +1,6 @@
 """CW File Formatter
 
-The home page offers two tasks:
+The home page offers four tasks:
 
 Generate PLU file
   Reads an .xlsx or .csv file, or cells pasted from Excel, and writes a
@@ -34,6 +34,25 @@ Process B&W Flight
   A review page lists the items, where they can be left out and their quantities
   changed. Each selected section gets its own CSV, named after the section.
 
+Remove PLUs
+  Takes two .xlsx/.csv files, each with a PLU column (with or without a header
+  row; the column can be chosen as on the PLU page), and writes the rows of the
+  first file whose PLU is not in the second file, all columns kept (and the
+  header row, if any). PLUs match ignoring leading zeros. The output is a CSV
+  (default) or an .xlsx file, saved next to the first file as <name>_removed.csv.
+
+Catalogue tickets
+  Takes a catalogue file (header row with PLU and ACTION, optionally DESCRIPTION)
+  and an exported stock file (header row with PLU, SOH and Active Plano Facings HZ,
+  anywhere in the file; line breaks in headings are ignored). Items are matched on
+  PLU, and those whose SOH is not '?' are written to two CSVs next to the catalogue
+  file:
+    <name>_tickets.csv  PLU, Active Plano Facings HZ  (action is a price update or
+                        additional line)
+    <name>_remove.csv   PLU, Description, SOH          (action is a removal)
+  A header row in both files is optional. Items not in the exported file, or with
+  another action, are left out; the page lists every item and where it goes.
+
 Usage:
   - Double-click the exe and pick a task on the home page (files can be dropped
     onto the window if tkinterdnd2 is installed), or
@@ -53,7 +72,7 @@ from dataclasses import dataclass, field
 
 TARGET_HEADER = "PLU"
 APP_NAME = "CW File Formatter"
-APP_VERSION = "2026.11.24"
+APP_VERSION = "2026.12.08"
 ICON_FILE = "icon.ico"
 
 
@@ -254,6 +273,189 @@ def extract_rows(rows, out_path, has_header=False, qty="1", plu_col=None, source
 def default_output_path(path):
     base, _ = os.path.splitext(path)
     return base + "_PLU.csv"
+
+
+# ---------------------------------------------------------------- remove PLUs
+def remove_plu_rows(rows, plu_col, has_header, remove_rows, remove_col, remove_has_header):
+    """Rows of a file without those whose PLU is in another file.
+
+    rows/remove_rows are all the rows of each file, plu_col/remove_col the index of
+    its PLU column. PLUs match ignoring leading zeros ('0654051' = '654051').
+    The header row (if any) is kept; rows above it and empty rows are left out.
+    Returns (rows to write, rows kept, rows removed).
+    """
+    columns, body, _ = plu_table(rows, has_header)
+    if not columns:
+        raise ExtractError("The first file is empty.")
+    r_columns, r_body, _ = plu_table(remove_rows, remove_has_header)
+    if not r_columns:
+        raise ExtractError("The second file is empty.")
+    remove = {_plu_key(p) for p in (_cell(r, remove_col) for _, r in r_body) if p}
+    if not remove:
+        raise ExtractError("The PLU column of the second file has nothing in it.")
+    kept = [r for _, r in body if not (_cell(r, plu_col) and _plu_key(_cell(r, plu_col)) in remove)]
+    out = kept
+    if has_header:  # the same header row plu_table picks
+        filled = [r for r in rows if any(str(c).strip() for c in r)]
+        header = next(
+            (r for r in filled if TARGET_HEADER.lower() in [str(c).strip().lower() for c in r]),
+            filled[0],
+        )
+        out = [header, *kept]
+    return out, len(kept), len(body) - len(kept)
+
+
+def _xlsx_value(text):
+    """A cell value for Excel: whole numbers as numbers unless that would lose leading zeros."""
+    text = str(text)
+    if re.fullmatch(r"-?(0|[1-9]\d{0,14})", text.strip()):
+        return int(text)
+    return text
+
+
+def write_rows(rows, out_path):
+    """Write rows to a .csv or .xlsx file (by its extension), without trailing empty columns."""
+    width = max((i + 1 for r in rows for i, c in enumerate(r) if str(c).strip()), default=0)
+    rows = [list(r[:width]) + [""] * (width - len(r[:width])) for r in rows]
+    if os.path.splitext(out_path)[1].lower() == ".xlsx":
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        for r in rows:
+            ws.append([_xlsx_value(c) if str(c) != "" else None for c in r])
+        wb.save(out_path)
+    else:
+        with open(out_path, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerows(rows)
+
+
+def default_removed_path(path, ext=".csv"):
+    base, _ = os.path.splitext(path)
+    return base + "_removed" + ext
+
+
+# ---------------------------------------------------------------- catalogue tickets
+ACTION_HEADER = "ACTION"
+DESCRIPTION_HEADER = "DESCRIPTION"
+FACINGS_HEADER = "Active Plano Facings HZ"
+UNKNOWN_SOH = "?"  # SOH shown for items the store doesn't stock
+# What happens to an item of the catalogue file
+TICKET, REMOVE, NOT_RANGED, NOT_EXPORTED, OTHER_ACTION = (
+    "ticket", "remove", "SOH is ?", "not in the exported file", "other action",
+)
+
+
+def _header_key(text):
+    """'Active\\nPlano\\nFacings\\nHZ' -> 'ACTIVEPLANOFACINGSHZ': headings compared loosely."""
+    return re.sub(r"[^A-Z0-9]", "", _norm_header(text))
+
+
+def find_header_row(rows, wanted, optional=(), source="file"):
+    """The first row holding every heading in wanted: (row index, {heading: column index}).
+
+    Headings match ignoring case, spaces, line breaks and punctuation. Headings in
+    optional are added when the header row has them.
+    """
+    keys = {name: _header_key(name) for name in (*wanted, *optional)}
+    for ri, row in enumerate(rows):
+        cells = [_header_key(c) for c in row]
+        if all(keys[name] in cells for name in wanted):
+            return ri, {name: cells.index(key) for name, key in keys.items() if key in cells}
+    names = ", ".join(f"'{n}'" for n in wanted)
+    raise ExtractError(f"No header row with the columns {names} was found in the {source}.")
+
+
+def ticket_action(text):
+    """TICKET for a price update or additional line, REMOVE for a removal, else OTHER_ACTION."""
+    text = _one_line(text).upper()
+    if "PRICE UPDATE" in text or "ADDITIONAL LINE" in text:
+        return TICKET
+    if "REMOVE" in text:
+        return REMOVE
+    return OTHER_ACTION
+
+
+@dataclass
+class TicketItem:
+    plu: str
+    description: str
+    action: str  # as written in the catalogue file
+    soh: str = ""
+    facings: str = ""
+    result: str = OTHER_ACTION  # TICKET, REMOVE or why it is left out
+
+
+def catalogue_tickets(input_rows, exported_rows):
+    """Match the catalogue file (PLU, ACTION) with the exported file (PLU, SOH, facings).
+
+    Items whose SOH is not '?' go to the ticket list when their action is a price
+    update or additional line, and to the remove list when it is a removal. PLUs
+    match ignoring leading zeros; a PLU listed twice in the catalogue file is used once.
+    The description comes from the catalogue file, else the exported file.
+    Returns [TicketItem], one per catalogue row with a PLU.
+    """
+    ri, cols = find_header_row(
+        input_rows, (TARGET_HEADER, ACTION_HEADER), (DESCRIPTION_HEADER,), "catalogue file"
+    )
+    ei, ecols = find_header_row(
+        exported_rows, (TARGET_HEADER, SOH_HEADER, FACINGS_HEADER), (DESCRIPTION_HEADER,),
+        "exported file",
+    )
+    exported = {}
+    for row in exported_rows[ei + 1:]:
+        key = _plu_key(_cell(row, ecols[TARGET_HEADER]))
+        if key and key != TARGET_HEADER:
+            exported.setdefault(key, row)
+
+    items, seen = [], set()
+    for row in input_rows[ri + 1:]:
+        plu = _cell(row, cols[TARGET_HEADER])
+        key = _plu_key(plu)
+        if not key or key == TARGET_HEADER or key in seen:
+            continue
+        seen.add(key)
+        item = TicketItem(
+            key if _is_number(plu) else plu,
+            _one_line(_cell(row, cols[DESCRIPTION_HEADER])) if DESCRIPTION_HEADER in cols else "",
+            _one_line(_cell(row, cols[ACTION_HEADER])),
+        )
+        found = exported.get(key)
+        if found is not None:
+            item.soh = _cell(found, ecols[SOH_HEADER])
+            item.facings = _cell(found, ecols[FACINGS_HEADER])
+            if not item.description and DESCRIPTION_HEADER in ecols:
+                item.description = _one_line(_cell(found, ecols[DESCRIPTION_HEADER]))
+        action = ticket_action(item.action)
+        if action == OTHER_ACTION:
+            item.result = OTHER_ACTION
+        elif found is None:
+            item.result = NOT_EXPORTED
+        elif item.soh == UNKNOWN_SOH:
+            item.result = NOT_RANGED
+        else:
+            item.result = action
+        items.append(item)
+    if not items:
+        raise ExtractError(f"No items were found under the '{TARGET_HEADER}' header in the catalogue file.")
+    return items
+
+
+def ticket_rows(items, header=True):
+    """Rows of the ticket file: PLU, Active Plano Facings HZ."""
+    rows = [(i.plu, i.facings) for i in items if i.result == TICKET]
+    return [(TARGET_HEADER, FACINGS_HEADER), *rows] if header else rows
+
+
+def remove_rows(items, header=True):
+    """Rows of the remove file: PLU, Description, SOH."""
+    rows = [(i.plu, i.description, i.soh) for i in items if i.result == REMOVE]
+    return [(TARGET_HEADER, "Description", SOH_HEADER), *rows] if header else rows
+
+
+def default_ticket_paths(path):
+    base, _ = os.path.splitext(path)
+    return base + "_tickets.csv", base + "_remove.csv"
 
 
 # ---------------------------------------------------------------- B&W flight
@@ -1936,6 +2138,10 @@ def build_home_page(parent, root, open_page):
          "Turn an Excel/CSV file or pasted cells into a PLU, QTY CSV."),
         ("bw", "Process B&W Flight",
          "Work out what to order for a B&W flight from a stock report."),
+        ("remove", "Remove PLUs",
+         "Take out the PLUs in one Excel/CSV file from another; save as CSV or XLSX."),
+        ("tickets", "Catalogue tickets",
+         "Split a catalogue file into tickets to print and items to remove, using an export's SOH."),
     ):
         ttk.Button(frm, text=label, style="Big.TButton", command=lambda p=page: open_page(p)).pack(
             fill="x", pady=(8, 0)
@@ -2322,6 +2528,576 @@ def build_plu_page(parent, root, go_home):
     load_preview()
     switch_mode()
     return Page(frm, run, go_home, use_file)
+
+
+def build_remove_page(parent, root, go_home):
+    """Remove the PLUs in one file from another and save what is left as CSV or XLSX."""
+    import subprocess
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    frm, body = _page(parent, "Remove PLUs", go_home)
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+    body.rowconfigure(1, weight=1)
+
+    def file_stamp(path):
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        return info.st_mtime_ns, info.st_size
+
+    def make_input(row, title, name):
+        """A file input with a preview, header option and PLU column choice."""
+        # columns/body/plu: as in plu_table; header: has a header row; detected: a
+        # PLU heading was found; path/stamp/error: the file the preview shows
+        st = {
+            "columns": [], "body": [], "plu": None, "header": False, "detected": False,
+            "path": "", "stamp": None, "error": "", "timer": None, "name": name,
+        }
+        var, header_var, plu_var = tk.StringVar(), tk.BooleanVar(), tk.StringVar()
+        box = ttk.Labelframe(body, text=title, padding=_px(8))
+        box.grid(row=row, column=0, sticky="nsew", pady=(0 if row == 0 else 10, 0))
+        box.columnconfigure(1, weight=1)
+        box.rowconfigure(1, weight=1)
+
+        def browse():
+            path = filedialog.askopenfilename(
+                title=f"Select the {name}", filetypes=FILE_TYPES,
+                initialdir=remembered_dir("dir_remove"),
+            )
+            if path:
+                set_setting("dir_remove", os.path.dirname(os.path.abspath(path)))
+                var.set(os.path.normpath(path))
+                load()
+
+        ttk.Label(box, text="File:").grid(row=0, column=0, sticky="w")
+        entry = ttk.Entry(box, textvariable=var, width=30)
+        entry.grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(box, text="Browse…", command=browse).grid(row=0, column=2)
+        opts = ttk.Frame(box)
+        opts.grid(row=0, column=3, sticky="e", padx=(16, 0))
+        ttk.Checkbutton(
+            opts, text="Has a header row", variable=header_var, command=lambda: header_changed()
+        ).pack(side="left")
+        ttk.Label(opts, text="PLU column:").pack(side="left", padx=(16, 6))
+        plu_box = ttk.Combobox(opts, textvariable=plu_var, state="disabled", width=22, height=15)
+        plu_box.pack(side="left")
+        plu_box.bind("<<ComboboxSelected>>", lambda e: pick(plu_box.current()))
+
+        table = RowsTable(box, 4, lambda: edited(), lambda p: pick(p))
+        table.frame.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=(6, 0))
+        foot = ttk.Frame(box)
+        foot.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        foot.columnconfigure(0, weight=1)
+        info = ttk.Label(foot)
+        info.grid(row=0, column=0, sticky="w")
+        table.buttons(foot).grid(row=0, column=1)
+
+        def find_columns(keep_plu=False):
+            chosen = st["plu"]
+            st["columns"], st["body"], st["plu"] = plu_table(table.rows, st["header"])
+            if keep_plu and any(i == chosen for i, _ in st["columns"]):
+                st["plu"] = chosen
+
+        def position():
+            return next((n for n, (i, _) in enumerate(st["columns"]) if i == st["plu"]), None)
+
+        def view():
+            return (
+                [label for _, label in st["columns"]], [i for i, _ in st["body"]],
+                [i for i, _ in st["columns"]], position(),
+            )
+
+        def show_plu():
+            header_var.set(st["header"])
+            labels = [label for _, label in st["columns"]]
+            pos = position()
+            plu_box.configure(values=labels, state="readonly" if labels else "disabled")
+            plu_var.set("" if pos is None else labels[pos])
+            table.mark(pos)
+            text, style = st["error"], "Warn.TLabel"
+            if not text:
+                style = "Hint.TLabel"
+                if os.path.isfile(st["path"]):
+                    text = f"{_plural(len(st['body']), 'row')}"
+                    if st["detected"]:
+                        text += ", PLU heading found"
+                    text += ". Click a column heading to make it the PLU column, double-click a value to change it."
+                elif root.can_drop and row == 0:
+                    text = "You can also drop files onto this window."
+            info.configure(text=text, style=style)
+            update_ready()
+
+        def pick(pos):
+            st["plu"] = st["columns"][pos][0]
+            show_plu()
+
+        def edited():
+            find_columns(keep_plu=True)
+            table.show(*view(), keep_place=True)
+            show_plu()
+
+        def header_changed():
+            table.finish()
+            st["header"] = header_var.get()
+            find_columns()
+            table.show(*view())
+            show_plu()
+
+        def load():
+            if st["timer"]:
+                root.after_cancel(st["timer"])
+            path = var.get().strip()
+            rows, error, stamp = [], "", file_stamp(path)
+            if os.path.isfile(path):
+                try:
+                    rows = [r for r in read_rows(path) if any(str(c).strip() for c in r)]
+                except PermissionError:
+                    error = "Could not open the file. Is it open in Excel?"
+                except Exception as e:  # noqa: BLE001
+                    error = f"Could not read the file: {_one_line(e)}"
+            st.update(path=path, stamp=stamp, error=error, timer=None)
+            table.load(rows)
+            st["header"] = st["detected"] = has_plu_header(rows)
+            find_columns()
+            table.show(*view())
+            show_plu()
+            if row == 0:
+                suggest_output()
+
+        def typed(*_):
+            if st["timer"]:
+                root.after_cancel(st["timer"])
+            st["timer"] = root.after(250, load)
+            update_ready()
+
+        def reason():
+            path = var.get().strip()
+            if not path:
+                return f"Choose the {name}"
+            if not os.path.isfile(path):
+                return f"The {name} was not found"
+            if st["path"] != path:
+                return "Reading the file…"
+            if st["error"]:
+                return f"The {name} could not be read"
+            if not st["columns"]:
+                return f"The {name} has no rows"
+            if st["plu"] is None:
+                return f"Choose the PLU column of the {name}"
+            return ""
+
+        var.trace_add("write", typed)
+        var.trace_add("write", lambda *_: None if entry.focus_get() is entry else _show_end(entry))
+        st.update(var=var, table=table, load=load, reason=reason)
+        return st
+
+    # --- output
+    fmt = tk.StringVar(value=".csv")  # CSV unless the user picks XLSX
+    out_var = tk.StringVar()
+    auto = {"path": ""}  # the output path last suggested
+
+    def suggest_output():
+        """Suggest an output path next to the first file, unless the user chose one."""
+        src = keep["var"].get().strip()
+        new = os.path.normpath(default_removed_path(src, fmt.get())) if src else ""
+        if not out_var.get().strip() or out_var.get().strip() == auto["path"]:
+            out_var.set(new)
+        auto["path"] = new
+
+    def format_changed():
+        out = out_var.get().strip()
+        if out:
+            new = os.path.splitext(out)[0] + fmt.get()
+            if out == auto["path"]:
+                auto["path"] = new
+            out_var.set(new)
+        else:
+            suggest_output()
+
+    keep = make_input(0, "1. File to remove PLUs from", "first file")
+    drop = make_input(1, "2. File with the PLUs to remove", "file of PLUs to remove")
+
+    ttk.Separator(body).grid(row=2, column=0, sticky="ew", pady=12)
+    out_box = ttk.Frame(body)
+    out_box.grid(row=3, column=0, sticky="ew")
+    out_box.columnconfigure(1, weight=1)
+    ttk.Label(out_box, text="Save as:").grid(row=0, column=0, sticky="w")
+    fmt_row = ttk.Frame(out_box)
+    fmt_row.grid(row=0, column=1, columnspan=2, sticky="w", padx=6)
+    for value, label in ((".csv", "CSV"), (".xlsx", "Excel (XLSX)")):
+        ttk.Radiobutton(
+            fmt_row, text=label, value=value, variable=fmt, command=format_changed
+        ).pack(side="left", padx=(0, 12))
+
+    def browse_output():
+        current = out_var.get().strip() or auto["path"] or "removed" + fmt.get()
+        kind = ("CSV", "*.csv") if fmt.get() == ".csv" else ("Excel workbook", "*.xlsx")
+        path = filedialog.asksaveasfilename(
+            title="Save output as",
+            initialdir=os.path.dirname(current) or None,
+            initialfile=os.path.basename(current),
+            defaultextension=fmt.get(),
+            filetypes=[kind],
+        )
+        if path:
+            out_var.set(os.path.normpath(path))
+        return bool(path)
+
+    ttk.Label(out_box, text="Output file:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+    out_entry = ttk.Entry(out_box, textvariable=out_var, width=48)
+    out_entry.grid(row=1, column=1, sticky="ew", padx=6, pady=(8, 0))
+    ttk.Button(out_box, text="Save as…", command=browse_output).grid(row=1, column=2, pady=(8, 0))
+    out_var.trace_add(
+        "write", lambda *_: None if out_entry.focus_get() is out_entry else _show_end(out_entry)
+    )
+
+    # --- action
+    def remove():
+        for src in (keep, drop):
+            src["table"].finish()
+        if update_ready():
+            return
+        changed = [s for s in (keep, drop) if file_stamp(s["path"]) != s["stamp"]]
+        if changed:
+            edits = any(s["table"].undo_steps for s in changed)
+            if messagebox.askyesno(
+                APP_NAME,
+                "A file has changed since it was opened here.\nLoad it again"
+                + (" (the changes you made in the preview will be lost)" if edits else "")
+                + "?\n\nChoose No to use what the preview shows.",
+            ):
+                for s in changed:
+                    s["load"]()
+                return
+
+        out = out_var.get().strip()
+        if not out:
+            suggest_output()
+            out = out_var.get().strip()
+        base, ext = os.path.splitext(out)
+        if ext.lower() != fmt.get():
+            out = (base if ext.lower() in (".csv", ".xlsx") else out) + fmt.get()
+            out_var.set(out)
+        if any(os.path.abspath(out) == os.path.abspath(s["path"]) for s in (keep, drop)):
+            messagebox.showerror(APP_NAME, "The output file can't be one of the input files.")
+            return
+        if os.path.exists(out) and not messagebox.askyesno(
+            APP_NAME, f"{os.path.basename(out)} already exists.\nReplace it?"
+        ):
+            return
+
+        try:
+            rows, kept, removed = remove_plu_rows(
+                keep["table"].rows, keep["plu"], keep["header"],
+                drop["table"].rows, drop["plu"], drop["header"],
+            )
+            write_rows(rows, out)
+        except ExtractError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        except PermissionError:
+            messagebox.showerror(APP_NAME, "Could not write the output file.\nIs it open in Excel?")
+            return
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, f"Unexpected error:\n{e}")
+            return
+        message = f"{out}\n\n{_plural(kept, 'row')} kept."
+        if not removed:
+            message += "\nNone of the PLUs in the second file were in the first file."
+        _result_dialog(
+            root, f"{_plural(removed, 'row')} removed", message,
+            [("Open folder", lambda: subprocess.Popen(["explorer", "/select,", out]))],
+        )
+
+    run, set_reason = _footer(frm, "Remove PLUs", remove)
+
+    def update_ready(*_):
+        reason = keep["reason"]() or drop["reason"]()
+        set_reason(reason)
+        return reason
+
+    def on_drop(path):
+        """A dropped file fills the first empty input, else the second."""
+        target = drop if keep["var"].get().strip() else keep
+        target["var"].set(os.path.normpath(path))
+        target["load"]()
+
+    for src in (keep, drop):
+        src["load"]()
+    return Page(frm, run, go_home, on_drop)
+
+
+def build_tickets_page(parent, root, go_home):
+    """Match a catalogue file with an exported stock file and write the ticket and remove CSVs."""
+    import subprocess
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    frm, body = _page(parent, "Catalogue tickets", go_home)
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(1, weight=1)
+
+    def file_stamp(path):
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        return info.st_mtime_ns, info.st_size
+
+    # --- inputs
+    inputs = ttk.Frame(body)
+    inputs.grid(row=0, column=0, sticky="ew")
+    inputs.columnconfigure(1, weight=1)
+    sources = []
+
+    def make_input(row, label, name, hint):
+        st = {"var": tk.StringVar(), "rows": [], "path": "", "stamp": None, "error": "",
+              "timer": None, "name": name}
+
+        def browse():
+            path = filedialog.askopenfilename(
+                title=f"Select the {name}", filetypes=FILE_TYPES,
+                initialdir=remembered_dir("dir_tickets"),
+            )
+            if path:
+                set_setting("dir_tickets", os.path.dirname(os.path.abspath(path)))
+                st["var"].set(os.path.normpath(path))
+                load()
+
+        ttk.Label(inputs, text=label).grid(row=row * 2, column=0, sticky="w", pady=(0 if row == 0 else 8, 0))
+        entry = ttk.Entry(inputs, textvariable=st["var"], width=48)
+        entry.grid(row=row * 2, column=1, sticky="ew", padx=6, pady=(0 if row == 0 else 8, 0))
+        ttk.Button(inputs, text="Browse…", command=browse).grid(
+            row=row * 2, column=2, pady=(0 if row == 0 else 8, 0)
+        )
+        ttk.Label(inputs, text=hint, style="Hint.TLabel").grid(row=row * 2 + 1, column=1, sticky="w", padx=6)
+
+        def load():
+            if st["timer"]:
+                root.after_cancel(st["timer"])
+            path = st["var"].get().strip()
+            rows, error = [], ""
+            if os.path.isfile(path):
+                try:
+                    rows = read_rows(path)
+                except PermissionError:
+                    error = f"Could not open the {name}. Is it open in Excel?"
+                except Exception as e:  # noqa: BLE001
+                    error = f"Could not read the {name}: {_one_line(e)}"
+            st.update(rows=rows, path=path, stamp=file_stamp(path), error=error, timer=None)
+            if row == 0:
+                suggest_output()
+            refresh()
+
+        def typed(*_):
+            if st["timer"]:
+                root.after_cancel(st["timer"])
+            st["timer"] = root.after(250, load)
+            update_ready()
+
+        def reason():
+            path = st["var"].get().strip()
+            if not path:
+                return f"Choose the {name}"
+            if not os.path.isfile(path):
+                return f"The {name} was not found"
+            if st["path"] != path:
+                return "Reading the file…"
+            if not st["error"] and not any(any(str(c).strip() for c in r) for r in st["rows"]):
+                return f"The {name} is empty"
+            return st["error"]
+
+        st["var"].trace_add("write", typed)
+        st["var"].trace_add("write", lambda *_: None if entry.focus_get() is entry else _show_end(entry))
+        st.update(load=load, reason=reason)
+        sources.append(st)
+        return st
+
+    catalogue = make_input(0, "Catalogue file:", "catalogue file", "Needs PLU and ACTION columns.")
+    exported = make_input(
+        1, "Exported file:", "exported file", f"Needs PLU, SOH and {FACINGS_HEADER} columns."
+    )
+
+    # --- preview of what happens to each item
+    box = ttk.Labelframe(body, text="Items", padding=_px(8))
+    box.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
+    box.columnconfigure(0, weight=1)
+    box.rowconfigure(0, weight=1)
+    cols = (("plu", "PLU", 80), ("desc", "Description", 300), ("action", "Action", 260),
+            ("soh", "SOH", 60), ("facings", "Facings", 60), ("result", "Goes to", 170))
+    tree = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", height=8)
+    for key, label, width in cols:
+        tree.heading(key, text=label, anchor="w")
+        tree.column(key, width=_px(width), stretch=key in ("desc", "action"), anchor="w")
+    tree.grid(row=0, column=0, sticky="nsew")
+    _scrollbar(tree, "vertical", 0, 1)
+    summary = ttk.Label(box, style="Hint.TLabel")
+    summary.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+    state = {"items": None, "error": ""}
+    result_text = {TICKET: "Tickets file", REMOVE: "Remove file", NOT_RANGED: "Left out: SOH is ?",
+                   NOT_EXPORTED: "Left out: not in exported file", OTHER_ACTION: "Left out: other action"}
+
+    def refresh():
+        tree.delete(*tree.get_children())
+        state.update(items=None, error="")
+        if all(s["rows"] for s in sources):
+            try:
+                state["items"] = catalogue_tickets(catalogue["rows"], exported["rows"])
+            except ExtractError as e:
+                state["error"] = str(e)
+        items = state["items"] or []
+        for item in items:
+            tree.insert("", "end", values=(
+                item.plu, item.description, item.action, item.soh, item.facings,
+                result_text[item.result],
+            ))
+        text, style = state["error"] or next((s["error"] for s in sources if s["error"]), ""), "Warn.TLabel"
+        if not text and items:
+            count = {r: sum(i.result == r for i in items) for r in result_text}
+            text = (f"{_plural(count[TICKET], 'item')} for the tickets file, "
+                    f"{count[REMOVE]:,} for the remove file")
+            left = [f"{count[r]:,} {r}" for r in (NOT_RANGED, NOT_EXPORTED, OTHER_ACTION) if count[r]]
+            if left:
+                text += "; left out: " + ", ".join(left)
+            blank = sum(i.result == TICKET and not i.facings for i in items)
+            if blank:
+                text += f". {_plural(blank, 'ticket item')} {'has' if blank == 1 else 'have'} no facings"
+            style = "Hint.TLabel"
+        elif not text and root.can_drop:
+            text, style = "You can also drop files onto this window.", "Hint.TLabel"
+        summary.configure(text=text, style=style)
+        update_ready()
+
+    # --- output
+    ttk.Separator(body).grid(row=2, column=0, sticky="ew", pady=12)
+    out_box = ttk.Frame(body)
+    out_box.grid(row=3, column=0, sticky="ew")
+    out_box.columnconfigure(1, weight=1)
+    ticket_var, remove_var = tk.StringVar(), tk.StringVar()
+    auto = {"ticket": "", "remove": ""}  # the output paths last suggested
+    header_var = tk.BooleanVar(value=bool(get_setting("tickets_header", True)))
+
+    def suggest_output():
+        src = catalogue["var"].get().strip()
+        new = [os.path.normpath(p) for p in default_ticket_paths(src)] if src else ["", ""]
+        for key, var, path in (("ticket", ticket_var, new[0]), ("remove", remove_var, new[1])):
+            if not var.get().strip() or var.get().strip() == auto[key]:
+                var.set(path)
+            auto[key] = path
+
+    def output_row(row, label, var, default_name):
+        def browse():
+            current = var.get().strip() or default_name
+            path = filedialog.asksaveasfilename(
+                title=f"Save the {label.lower().rstrip(':')} as",
+                initialdir=os.path.dirname(current) or None,
+                initialfile=os.path.basename(current),
+                defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            )
+            if path:
+                var.set(os.path.normpath(path))
+
+        ttk.Label(out_box, text=label).grid(row=row, column=0, sticky="w", pady=(0 if row == 0 else 8, 0))
+        entry = ttk.Entry(out_box, textvariable=var, width=48)
+        entry.grid(row=row, column=1, sticky="ew", padx=6, pady=(0 if row == 0 else 8, 0))
+        ttk.Button(out_box, text="Save as…", command=browse).grid(
+            row=row, column=2, pady=(0 if row == 0 else 8, 0)
+        )
+        var.trace_add("write", lambda *_: None if entry.focus_get() is entry else _show_end(entry))
+
+    output_row(0, "Tickets file:", ticket_var, "tickets.csv")
+    ttk.Label(out_box, text=f"PLU, {FACINGS_HEADER}: price updates and additional lines",
+              style="Hint.TLabel").grid(row=1, column=1, sticky="w", padx=6)
+    output_row(2, "Remove file:", remove_var, "remove.csv")
+    ttk.Label(out_box, text="PLU, Description, SOH: items to remove",
+              style="Hint.TLabel").grid(row=3, column=1, sticky="w", padx=6)
+    ttk.Checkbutton(
+        out_box, text="Header row in the files", variable=header_var,
+        command=lambda: set_setting("tickets_header", header_var.get()),
+    ).grid(row=4, column=1, sticky="w", padx=6, pady=(8, 0))
+
+    # --- action
+    def write():
+        if update_ready():
+            return
+        changed = [s for s in sources if file_stamp(s["path"]) != s["stamp"]]
+        if changed:
+            if messagebox.askyesno(
+                APP_NAME, "A file has changed since it was opened here.\nLoad it again?"
+                "\n\nChoose No to use what was read before.",
+            ):
+                for s in changed:
+                    s["load"]()
+                return
+
+        outs = []
+        for var in (ticket_var, remove_var):
+            out = var.get().strip()
+            if os.path.splitext(out)[1].lower() != ".csv":
+                out += ".csv"
+                var.set(out)
+            outs.append(out)
+        ticket_out, remove_out = outs
+        inputs_ = [os.path.abspath(s["path"]) for s in sources]
+        if os.path.abspath(ticket_out) == os.path.abspath(remove_out):
+            messagebox.showerror(APP_NAME, "The tickets file and the remove file must be different files.")
+            return
+        if any(os.path.abspath(o) in inputs_ for o in outs):
+            messagebox.showerror(APP_NAME, "An output file can't be one of the input files.")
+            return
+        existing = [os.path.basename(o) for o in outs if os.path.exists(o)]
+        if existing and not messagebox.askyesno(
+            APP_NAME, f"{' and '.join(existing)} already {'exists' if len(existing) == 1 else 'exist'}."
+            "\nReplace?"
+        ):
+            return
+
+        items, header = state["items"], header_var.get()
+        try:
+            write_order(ticket_rows(items, header), ticket_out)
+            write_order(remove_rows(items, header), remove_out)
+        except PermissionError:
+            messagebox.showerror(APP_NAME, "Could not write an output file.\nIs it open in Excel?")
+            return
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, f"Unexpected error:\n{e}")
+            return
+        tickets = sum(i.result == TICKET for i in items)
+        removes = sum(i.result == REMOVE for i in items)
+        _result_dialog(
+            root, "Files saved",
+            f"{ticket_out}\n{_plural(tickets, 'item')} to ticket.\n\n"
+            f"{remove_out}\n{_plural(removes, 'item')} to remove.",
+            [("Open folder", lambda: subprocess.Popen(["explorer", "/select,", ticket_out]))],
+        )
+
+    run, set_reason = _footer(frm, "Save files", write)
+
+    def update_ready(*_):
+        reason = catalogue["reason"]() or exported["reason"]()
+        if not reason and state["error"]:
+            reason = "See the message under the items"
+        elif not reason and state["items"] is None:
+            reason = "Reading the files…"
+        elif not reason and not (ticket_var.get().strip() and remove_var.get().strip()):
+            reason = "Choose where to save the files"
+        set_reason(reason)
+        return reason
+
+    ticket_var.trace_add("write", update_ready)
+    remove_var.trace_add("write", update_ready)
+
+    def on_drop(path):
+        """A dropped file fills the catalogue file, or the exported file once that is chosen."""
+        target = exported if catalogue["var"].get().strip() else catalogue
+        target["var"].set(os.path.normpath(path))
+        target["load"]()
+
+    refresh()
+    return Page(frm, run, go_home, on_drop)
 
 
 def build_bw_page(parent, root, go_home, go_next):
@@ -3637,6 +4413,8 @@ def run_gui():
     pages["home"] = build_home_page(container, root, show)
     pages["plu"] = build_plu_page(container, root, go_home)
     pages["bw"] = build_bw_page(container, root, go_home, open_stock)
+    pages["remove"] = build_remove_page(container, root, go_home)
+    pages["tickets"] = build_tickets_page(container, root, go_home)
     steps = ("bw", "bw_stock", "bw_review")  # the pages of BW_STEPS
 
     def go_step(i):
