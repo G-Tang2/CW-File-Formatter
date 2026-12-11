@@ -1,6 +1,6 @@
 """CW File Formatter
 
-The home page offers four tasks:
+The home page offers five tasks:
 
 Generate PLU file
   Reads an .xlsx or .csv file, or cells pasted from Excel, and writes a
@@ -53,6 +53,25 @@ Catalogue tickets
   A header row in both files is optional. Items not in the exported file, or with
   another action, are left out; the page lists every item and where it goes.
 
+Order from export
+  Takes an exported order (.xlsx/.csv) with a header row holding PLU, SOH, On Order,
+  Multiple Lock, Active Plano Facings HZ and EXP (anywhere in the file; line breaks in
+  headings are ignored) and lists every row with a PLU under all the file's columns,
+  sized to fit the window. Days On Hand is worked out as
+      (Order Quantity + SOH + On Order) / (EXP / 28), rounded up to a whole number;
+  rows where it can't be (SOH is '?' or EXP is 0) are left out, and so are rows
+  already on order (On Order isn't 0; blank counts as 0). On loading, each Order
+  Quantity is set to the whole number above 0 that brings Days On Hand closest to 28,
+  in whole Multiple Locks (the file's own quantities are replaced). Only Order Quantity
+  can be changed (Days On Hand follows as you type); the list can be sorted by any
+  column, searched, filtered by Supplier (if the file has that column), and rows
+  removed with Del. Unit Cost is shown to 2 decimal places. A typed quantity must be
+  a whole number and is rounded up to a multiple of the Multiple Lock: 1 with a lock
+  of 3 becomes 3. Order Quantity and Days On Hand columns are added if the file has
+  none. The listed items (after the search and supplier filter) with an order
+  quantity above 0 are written to a two-column CSV (PLU, QTY), no header row, saved
+  next to the export as <name>_ORDER.csv.
+
 Usage:
   - Double-click the exe and pick a task on the home page (files can be dropped
     onto the window if tkinterdnd2 is installed), or
@@ -63,6 +82,7 @@ Usage:
 import copy
 import csv
 import datetime
+import functools
 import json
 import math
 import os
@@ -72,7 +92,7 @@ from dataclasses import dataclass, field
 
 TARGET_HEADER = "PLU"
 APP_NAME = "CW File Formatter"
-APP_VERSION = "2026.12.08"
+APP_VERSION = "2026.12.11"
 ICON_FILE = "icon.ico"
 
 
@@ -161,11 +181,43 @@ def _read_csv(path):
     return [list(row) for row in csv.reader(lines, dialect)]
 
 
-def _read_xlsx(path):
+def _bind_merged_values_only(reader):
+    """Stand-in for openpyxl's WorksheetReader.bind_merged_cells that empties the cells
+    covered by a merge, as openpyxl does, but skips redrawing their borders. That redraw
+    is most of the load time of a sheet with many merged cells, and only values are used."""
+    from openpyxl.cell.cell import MergedCell
+    from openpyxl.utils import range_boundaries
+
+    if not reader.parser.merged_cells:
+        return
+    cells = reader.ws._cells
+    for merged in reader.parser.merged_cells.mergeCell:
+        min_col, min_row, max_col, max_row = range_boundaries(merged.ref)
+        for row in range(min_row, max_row + 1):
+            for col in range(min_col, max_col + 1):
+                if (row, col) != (min_row, min_col):
+                    cells[row, col] = MergedCell(reader.ws, row, col)
+
+
+def _load_values_workbook(path):
     import openpyxl
 
+    try:
+        from openpyxl.worksheet._reader import WorksheetReader
+
+        original = WorksheetReader.bind_merged_cells
+    except (ImportError, AttributeError):  # openpyxl changed: load the slow way
+        return openpyxl.load_workbook(path, data_only=True)
+    WorksheetReader.bind_merged_cells = _bind_merged_values_only
+    try:
+        return openpyxl.load_workbook(path, data_only=True)
+    finally:
+        WorksheetReader.bind_merged_cells = original
+
+
+def _read_xlsx(path):
     # Not read_only: read-only mode doesn't expose which rows are hidden.
-    wb = openpyxl.load_workbook(path, data_only=True)
+    wb = _load_values_workbook(path)
     try:
         ws = wb.active
         rows = []
@@ -1019,6 +1071,262 @@ def default_order_folder(flight_path):
     return os.path.splitext(flight_path)[0] + "_ORDER"
 
 
+# ---------------------------------------------------------------- order from export
+ON_ORDER_LABEL = "On Order"
+MULTIPLE_LOCK_HEADER = "Multiple Lock"
+EXP_HEADER = "EXP"
+ORDER_QTY_HEADER = "Order Quantity"
+DAYS_ON_HAND_HEADER = "Days On Hand"
+EXPORT_SUPPLIER_HEADER = "Supplier"  # optional: lets the list be filtered by supplier
+UNIT_COST_HEADER = "Unit Cost"  # optional: shown to 2 decimal places
+EXPORT_HEADERS = (
+    TARGET_HEADER, SOH_HEADER, ON_ORDER_LABEL, MULTIPLE_LOCK_HEADER, FACINGS_HEADER, EXP_HEADER,
+)
+DAYS_PER_EXP = 28  # EXP is the expected sales over 28 days
+# The columns of an exported order that are shown, in this order; the rest are left out.
+# Those the file doesn't have are left out too, except Order Quantity and Days On Hand.
+EXPORT_COLUMNS = (
+    TARGET_HEADER, "Description", EXPORT_SUPPLIER_HEADER, ORDER_QTY_HEADER, MULTIPLE_LOCK_HEADER,
+    DAYS_ON_HAND_HEADER, SOH_HEADER, FACINGS_HEADER, ON_ORDER_LABEL, EXP_HEADER,
+    UNIT_COST_HEADER, "Active Catalogue",
+)
+
+
+def days_on_hand(qty, soh, on_order, exp):
+    """(Order Quantity + SOH + On Order) / (EXP / 28): how many days the stock lasts once
+    the order arrives, rounded up to a whole number of days.
+
+    Blank values count as 0. None when a value isn't a number (e.g. SOH '?') or EXP
+    isn't above 0, since then the stock never runs out at that rate.
+    """
+    values = [_to_number(v) for v in (qty or "", soh, on_order)]
+    exp = _to_number(exp)
+    if None in values or exp is None or exp <= 0:
+        return None
+    # Rounding first hides float noise such as 14.000000000000002
+    return math.ceil(round(sum(values) / (exp / DAYS_PER_EXP), 6))
+
+
+def round_to_lock(qty, lock):
+    """qty raised to the next multiple of the Multiple Lock: 1 with a lock of 3 -> 3, 4 -> 6.
+
+    Unchanged when qty is blank or 0, or there is no lock (blank, not a number, 0 or less).
+    """
+    if not qty or not lock or lock <= 0:
+        return qty
+    return round(math.ceil(round(qty / lock, 6)) * lock, 6)
+
+
+TARGET_DAYS = 28  # the Days On Hand the suggested order quantities aim for
+
+
+def lock_step(lock):
+    """The smallest whole number that is a multiple of the Multiple Lock (1 if none)."""
+    if not lock or lock <= 0:
+        return 1
+    for k in range(1, 1001):
+        step = round(k * lock, 6)
+        if step == int(step):
+            return int(step)
+    return 1
+
+
+def suggest_qty(soh, on_order, exp, lock=None, target=TARGET_DAYS):
+    """The order quantity that brings Days On Hand closest to target: a whole number above
+    0 and a multiple of the Multiple Lock. Ties go to the smaller quantity. None when
+    Days On Hand can't be worked out.
+
+    Days On Hand is exactly the target when Order Quantity = target / 28 x EXP - SOH -
+    On Order, and grows with the quantity, so the multiples either side of that are the
+    only ones to compare.
+    """
+    if days_on_hand("", soh, on_order, exp) is None:
+        return None
+    step = lock_step(lock)
+    ideal = target / DAYS_PER_EXP * _to_number(exp) - _to_number(soh) - _to_number(on_order)
+    low = max(math.floor(round(ideal / step, 6)), 1) * step
+    return min(
+        (low, low + step),
+        key=lambda q: (abs(days_on_hand(str(q), soh, on_order, exp) - target), q),
+    )
+
+
+@dataclass
+class ExportItem:
+    cells: list  # display text of each column of the ExportTable
+    qty: float = None  # Order Quantity; the user may change it
+    original: float = None  # Order Quantity suggested on loading
+    days: float = None  # Days On Hand, worked out
+    lock: float = None  # Multiple Lock, if it is a number above 0
+    read: float = None  # Order Quantity as written in the file
+    loaded: list = field(default_factory=list)  # cells after loading, to tell what changed
+    deleted: bool = False  # taken off the list by the user
+
+    @property
+    def changed(self):
+        return self.deleted or self.qty != self.original or self.cells != self.loaded
+
+
+@dataclass
+class ExportTable:
+    headers: list  # one label per column shown
+    items: list  # [ExportItem], in file order
+    plu: int  # indexes into headers
+    qty: int
+    days: int
+    soh: int
+    on_order: int
+    exp: int
+    numeric: list = field(default_factory=list)  # per column: every filled cell is a number
+    added: list = field(default_factory=list)  # headers the file didn't have
+    removed: int = 0  # rows left out because Days On Hand can't be worked out
+    supplier: int = None  # the Supplier column, if the file has one
+    cost: int = None  # the Unit Cost column, if the file has one
+    on_order_out: int = 0  # rows left out because On Order isn't 0
+
+    @property
+    def inputs(self):
+        """The columns Days On Hand is worked out from, which the user may change."""
+        return (self.soh, self.on_order, self.exp)
+
+    def update_days(self, item):
+        """Work out an item's Days On Hand again from its cells."""
+        qty = "" if item.qty is None else str(item.qty)
+        item.days = days_on_hand(qty, *(item.cells[c] for c in self.inputs))
+        item.cells[self.days] = "" if item.days is None else str(item.days)
+
+
+def parse_export_rows(rows, source="file"):
+    """Read an exported order: a header row with PLU, SOH, On Order, Multiple Lock, Active
+    Plano Facings HZ and EXP (in any order and anywhere in the file; line breaks in the
+    headings are ignored), and an item for each row below it with a PLU.
+
+    Order Quantity and Days On Hand columns are added when the file has none. Days On
+    Hand is always worked out again, see days_on_hand; rows where it can't be (SOH '?',
+    EXP 0 ...) are left out, and so are rows already on order (On Order isn't 0). Only
+    the columns in EXPORT_COLUMNS are kept, in that order.
+    """
+    if not any(any(str(c).strip() for c in r) for r in rows):
+        raise ExtractError(f"The {source} is empty.")
+    ri, found = find_header_row(
+        rows, EXPORT_HEADERS, (ORDER_QTY_HEADER, DAYS_ON_HAND_HEADER), source
+    )
+    header = rows[ri]
+    body = [
+        r for r in rows[ri + 1:]
+        if _plu_key(_cell(r, found[TARGET_HEADER])) not in ("", TARGET_HEADER)
+    ]  # leaves out totals rows and the header row repeated
+    if not body:
+        raise ExtractError(f"No items were found under the '{TARGET_HEADER}' header in the {source}.")
+
+    columns, used = [], set()  # [(column index in the file or None, label)]
+    for ci in range(max(len(r) for r in [header, *body])):
+        label = _one_line(_cell(header, ci))
+        if not label and not any(_cell(r, ci) for r in body):
+            continue
+        label = label or f"Column {ci + 1}"
+        if label.casefold() in used:
+            label = f"{label} (column {ci + 1})"
+        used.add(label.casefold())
+        columns.append((ci, label))
+    added = []
+    for name in (ORDER_QTY_HEADER, DAYS_ON_HAND_HEADER):
+        if name not in found:
+            columns.append((None, name))
+            added.append(name)
+
+    def column(name):
+        if name in found:
+            return next((c for c in columns if c[0] == found[name]), None)
+        return next((c for c in columns if _header_key(c[1]) == _header_key(name)), None)
+
+    columns = [c for c in map(column, EXPORT_COLUMNS) if c]
+    position = {ci: n for n, (ci, _) in enumerate(columns) if ci is not None}
+
+    def at(name):
+        return position[found[name]] if name in found else [c[1] for c in columns].index(name)
+
+    plu, qty, days = at(TARGET_HEADER), at(ORDER_QTY_HEADER), at(DAYS_ON_HAND_HEADER)
+    soh, on_order, exp, lock = (
+        at(n) for n in (SOH_HEADER, ON_ORDER_LABEL, EXP_HEADER, MULTIPLE_LOCK_HEADER)
+    )
+    headers = [c[1] for c in columns]
+    keys = [_header_key(h) for h in headers]
+
+    def optional(name):
+        key = _header_key(name)
+        return keys.index(key) if key in keys else None
+
+    table = ExportTable(headers, [], plu, qty, days, soh, on_order, exp, added=added)
+    table.supplier = optional(EXPORT_SUPPLIER_HEADER)
+    cost = table.cost = optional(UNIT_COST_HEADER)
+    for row in body:
+        cells = [_one_line(_cell(row, ci)) if ci is not None else "" for ci, _ in columns]
+        if _to_number(cells[on_order]) != 0:  # already on order (blank counts as 0)
+            table.on_order_out += 1
+            continue
+        if _is_number(cells[plu]):
+            cells[plu] = _plu_key(cells[plu])
+        if cost is not None and _to_number(cells[cost]) is not None:
+            cells[cost] = f"{_to_number(cells[cost]):.2f}"  # to the cent
+        item = ExportItem(cells)
+        value = _to_number(cells[qty]) if cells[qty] else None
+        item.read = None if value is None else round(value, 6)
+        multiple = _to_number(cells[lock]) if cells[lock] else None
+        item.lock = multiple if multiple and multiple > 0 else None
+        item.qty = item.original = suggest_qty(
+            *(cells[c] for c in table.inputs), item.lock
+        )
+        if item.qty is None:  # Days On Hand can't be worked out
+            table.removed += 1
+            continue
+        table.update_days(item)
+        item.loaded = list(cells)
+        table.items.append(item)
+    if not table.items:
+        raise ExtractError(
+            f"Every item in the {source} is already on order ({ON_ORDER_LABEL} isn't 0) or "
+            f"Days On Hand can't be worked out for it (SOH is ? or EXP is 0), so there is "
+            f"nothing to show."
+        )
+    table.numeric = [
+        all(_to_number(i.cells[c]) is not None for i in table.items if i.cells[c])
+        for c in range(len(columns))
+    ]
+    return table
+
+
+def export_order_lines(table, indexes=None):
+    """The (PLU, QTY) rows of the order: items with an order quantity above 0 that weren't
+    deleted; only those at indexes (e.g. the ones the filters show), if given."""
+    items = table.items if indexes is None else [table.items[n] for n in indexes]
+    return [
+        (i.cells[table.plu], _format_qty(i.qty))
+        for i in items if not i.deleted and i.qty and i.qty > 0
+    ]
+
+
+def default_export_order_path(path, suppliers=()):
+    """'Aisle 5.xlsx' -> 'Aisle 5_ORDER.csv'; with suppliers ['SI', 'WH'] ->
+    'Aisle 5_SI-WH_ORDER.csv'."""
+    names = sorted({supplier_key(s) for s in suppliers if s.strip()}, key=_natural_key)
+    # Characters Windows doesn't allow in file names
+    tag = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", "-".join(names)).strip(" .")
+    return os.path.splitext(path)[0] + (f"_{tag}" if tag else "") + "_ORDER.csv"
+
+
+EXPORT_DAYS_LOW, EXPORT_DAYS_HIGH = 21, 42  # Days On Hand in this range is coloured as fine
+
+
+def days_band(days):
+    """'days_low' (yellow), 'days_ok' (green) or 'days_high' (red), None if not known."""
+    if days is None:
+        return None
+    if days < EXPORT_DAYS_LOW:
+        return "days_low"
+    return "days_ok" if days <= EXPORT_DAYS_HIGH else "days_high"
+
+
 # ---------------------------------------------------------------- GUI
 def enable_high_dpi():
     """Tell Windows we render at native DPI so it doesn't bitmap-stretch (blur) the UI."""
@@ -1062,13 +1370,195 @@ _scale = 1.0
 LIGHT = {
     "field": "#ffffff", "text": "#1c1c1c", "hint": "#5f6368", "ok": "#1a7f37", "warn": "#b3261e",
     "step": "#005fb8", "on": "#e6f0fb", "off": "#80868b", "section": "#e9ebee", "border": "#d9d9d9", "box": "#868686", "mark": "#ffffff",
-    "selected": "#b9d7f5",
+    "selected": "#b9d7f5", "edit": "#fff6bf", "stripe": "#f6f7f9",
+    # (ticked row, heading row) for each group of a list, so neighbouring groups differ:
+    # blue, green, amber, purple, teal, rose, orange, olive
+    "groups": (
+        ("#e6f0fb", "#cfe2f7"), ("#e7f5ea", "#cdebd4"), ("#fdf3dc", "#f8e3b0"),
+        ("#f0e9fa", "#ddd0f3"), ("#e0f4f3", "#bfe7e4"), ("#fbe8ee", "#f5ccd9"),
+        ("#fdeee2", "#f9d7bd"), ("#eef4dc", "#dbe8b6"),
+    ),
+    # Buttons: (fill, hovered, pressed, edge, text), darker than the window so they stand
+    # out from it; "button_off" is a disabled one. The edge turns "step" with the focus.
+    "button": ("#e3e8ef", "#d6dde7", "#c8d1de", "#aab5c4", "#1c1c1c"),
+    "button_off": ("#f0f0f0", "#f0f0f0", "#f0f0f0", "#e0e0e0", "#a2a2a2"),
+    "heading": ("#f7f7f7", "#ececec", "#e2e2e2"),  # list headings: rest, hovered, pressed
+    # Days On Hand on the export page: (background, text) below, within and above the range
+    "days_low": ("#ffe98a", "#5c4600"), "days_ok": ("#bfe8cb", "#0f5a2c"),
+    "days_high": ("#f8c4cb", "#8f1530"),
 }
 DARK = {
     "field": "#202020", "text": "#fafafa", "hint": "#a8adb3", "ok": "#6ccb5f", "warn": "#ff99a4",
     "step": "#57c8ff", "on": "#1d3146", "off": "#8b9096", "section": "#343434", "border": "#3a3a3a", "box": "#9a9a9a", "mark": "#000000",
-    "selected": "#2b5a88",
+    "selected": "#2b5a88", "edit": "#4a4120", "stripe": "#272727",
+    "groups": (
+        ("#1d3146", "#27466a"), ("#1d3a26", "#285236"), ("#3d3318", "#594a1f"),
+        ("#2f2645", "#43366a"), ("#173a39", "#1f5452"), ("#42222d", "#613243"),
+        ("#432a1a", "#633d22"), ("#323a1a", "#485424"),
+    ),
+    "button": ("#3a3f46", "#464c54", "#31353b", "#565d66", "#fafafa"),
+    "button_off": ("#2a2a2a", "#2a2a2a", "#2a2a2a", "#333333", "#5d5d5d"),
+    "heading": ("#262626", "#303030", "#383838"),
+    "days_low": ("#5c4b12", "#ffe27a"), "days_ok": ("#1f5233", "#a5e8bb"),
+    "days_high": ("#64232f", "#ffb3c0"),
 }
+
+
+# The theme's image elements that stretch over a big area: (element, its images as
+# (state, sprite) with "" for the default, border (left, top, right, bottom), sticky,
+# direction stretched, layouts that use it). Copied from sv_ttk's theme files.
+_TEXTBOX = (
+    ("", "textbox-rest"), ("focus hover !invalid", "textbox-focus"),
+    ("invalid", "textbox-error"), ("disabled", "textbox-dis"),
+    ("focus !invalid", "textbox-focus"), ("hover", "textbox-hover"),
+)
+_WIDE_ELEMENTS = (
+    ("Entry.field", _TEXTBOX, (5, 5, 5, 5), "nsew", "both", ("TEntry",)),
+    ("Spinbox.field", _TEXTBOX[:4] + (("focus", "textbox-focus"),) + _TEXTBOX[4:],
+     (5, 5, 5, 5), "nsew", "both", ("TSpinbox",)),
+    ("Combobox.field", (
+        ("", "textbox-rest"), ("readonly focus", "button-focus"),
+        ("readonly disabled", "button-dis"), ("readonly pressed", "button-pressed"),
+        ("readonly hover", "button-hover"), ("readonly", "button-rest"),
+        ("focus hover !invalid", "textbox-focus"), ("invalid", "textbox-error"),
+        ("disabled", "textbox-dis"), ("focus", "textbox-focus"),
+        ("focus !invalid", "textbox-focus"), ("hover", "textbox-hover"),
+    ), (5, 5, 5, 5), "", "both", ("TCombobox",)),
+    ("Horizontal.Scrollbar.trough", (("", "scrollbar-trough-hor"),), (6, 0, 6, 0), "ew",
+     "x", ("Horizontal.TScrollbar",)),
+    ("Horizontal.Scrollbar.thumb", (("", "scrollbar-thumb-hor"),), (3, 0, 3, 0), "ew",
+     "x", ("Horizontal.TScrollbar",)),
+    ("Vertical.Scrollbar.trough", (("", "scrollbar-trough-vert"),), (0, 6, 0, 6), "ns",
+     "y", ("Vertical.TScrollbar",)),
+    ("Vertical.Scrollbar.thumb", (("", "scrollbar-thumb-vert"),), (0, 3, 0, 3), "ns",
+     "y", ("Vertical.TScrollbar",)),
+    ("Labelframe.border", (("", "card"),), (5, 5, 5, 5), "nsew", "both", ("TLabelframe",)),
+)
+
+
+def _wide_elements(root, dark):
+    """Use big copies of the theme's images for text boxes, lists to pick from, scroll
+    bars and framed boxes. Tk draws an element bigger than its image by tiling the
+    image's middle, and the theme's images are about 20 pixels, so a wide search box
+    took thousands of tiles: 0.09 s each time a letter was typed. The copies look the
+    same (their middles are made of the same tiles) but take a few."""
+    from tkinter import ttk
+
+    tk_ = root.tk
+    style = ttk.Style(root)
+    theme = "sv_dark" if dark else "sv_light"
+    if not hasattr(root, "wide_images"):
+        root.wide_images = {}
+
+    def big(sprite, border, direction):
+        key = (theme, sprite, direction)
+        if key not in root.wide_images:
+            src = tk_.eval(f"set ::ttk::theme::{theme}::I({sprite})")
+            w, h = int(tk_.call("image", "width", src)), int(tk_.call("image", "height", src))
+            width = 1600 if direction in ("x", "both") else w
+            height = 400 if direction in ("y", "both") else h
+            left, top, right, bottom = border
+            dst = tk_.call("image", "create", "photo", "-width", width, "-height", height)
+            xs = [(0, left, 0, left), (left, w - right, left, width - right),
+                  (w - right, w, width - right, width)]
+            ys = [(0, top, 0, top), (top, h - bottom, top, height - bottom),
+                  (h - bottom, h, height - bottom, height)]
+            for sx1, sx2, dx1, dx2 in xs:
+                for sy1, sy2, dy1, dy2 in ys:
+                    if sx2 > sx1 and sy2 > sy1:  # copying to a bigger area tiles
+                        tk_.call(dst, "copy", src, "-from", sx1, sy1, sx2, sy2,
+                                 "-to", dx1, dy1, dx2, dy2)
+            root.wide_images[key] = (dst, w, h)
+        return root.wide_images[key]
+
+    for element, images, border, sticky, direction, layouts in _WIDE_ELEMENTS:
+        wide = f"Wide.{element}"
+        if wide not in style.element_names():  # each theme has its own elements
+            spec, size = [], None
+            for state, sprite in images:
+                name, w, h = big(sprite, border, direction)
+                size = size or (w, h)
+                spec += [name] if not state else [state, name]
+            left, top, right, bottom = border
+            options = ["-border", (left, top, right, bottom), "-width", size[0], "-height", size[1]]
+            if sticky:
+                options += ["-sticky", sticky]
+            if element == "Labelframe.border":
+                options += ["-padding", 4]  # as the theme's: keeps the label hidden inside
+            tk_.call("ttk::style", "element", "create", wide, "image", tuple(spec), *options)
+        for layout in layouts:
+            if layout == "TLabelframe":
+                # Only the border: the theme's layout has a label inside it too, but
+                # written so that Tk reads it as a name that draws nothing; rewritten
+                # properly it would draw the frame's title a second time
+                style.layout(layout, [(wide, {"sticky": "nswe"})])
+            else:
+                style.layout(layout, _renamed(style.layout(layout), element, wide))
+
+
+def _renamed(layout, old, new):
+    """A ttk layout with element old replaced by new."""
+    out = []
+    for name, options in layout:
+        options = dict(options)
+        if "children" in options:
+            options["children"] = _renamed(options["children"], old, new)
+        out.append((new if name == old else name, options))
+    return out
+
+
+def _button_style(root, colors):
+    """Draw ordinary buttons (TButton, and Big.TButton which takes its look) filled with
+    colors["button"], so they stand out from the window more than the theme's own do.
+    The images are redrawn on each theme change; the main buttons (Accent) keep theirs."""
+    from tkinter import PhotoImage, ttk
+
+    style = ttk.Style(root)
+    if not hasattr(root, "button_images"):
+        root.button_images = {}
+    radius, line = _px(4), max(1, _px(1))
+    size = 2 * radius + 4
+    fill, hover, pressed, edge, text = colors["button"]
+    off = colors["button_off"]
+    looks = {
+        "rest": (fill, edge), "hover": (hover, edge), "pressed": (pressed, edge),
+        "focus": (fill, colors["step"]), "focus_hover": (hover, colors["step"]),
+        "off": (off[0], off[3]),
+    }
+    for look, (inside, border) in looks.items():
+        if look not in root.button_images:
+            root.button_images[look] = PhotoImage(master=root)
+        root.button_images[look].configure(data=_png(_stretched(
+            _rounded_pixels(size, radius, line, inside, border), _px(600), _px(120)
+        )))
+    images = root.button_images
+    if "Filled.Button.button" not in style.element_names():  # each theme has its own
+        style.element_create(
+            "Filled.Button.button", "image", images["rest"],
+            ("disabled", images["off"]), ("pressed", images["pressed"]),
+            ("active", "focus", images["focus_hover"]), ("active", images["hover"]),
+            ("focus", images["focus"]),
+            # The image is big (see _stretched); a button needs only the corners
+            border=radius + 1, sticky="nsew", width=size, height=size,
+        )
+    style.layout("TButton", [("Filled.Button.button", {"sticky": "nswe", "children": [
+        ("Button.padding", {"sticky": "nswe", "children": [
+            ("Button.label", {"expand": "1", "sticky": "nswe"})]})]})])
+    style.configure("TButton", foreground=text)
+    style.map("TButton", foreground=[("disabled", off[4])])
+
+
+def _group_colors(tree, colors):
+    """Tags row0, row1 ... (ticked rows) and head0, head1 ... (heading rows), one colour
+    for each group; _group_tag picks a group's."""
+    for i, (row, head) in enumerate(colors["groups"]):
+        tree.tag_configure(f"row{i}", background=row)
+        tree.tag_configure(f"head{i}", background=head, font=("Segoe UI", 10, "bold"))
+
+
+def _group_tag(kind, group):
+    """The tag of group number group: kind is "row" or "head"."""
+    return f"{kind}{group % len(LIGHT['groups'])}"
 
 
 def _px(n):
@@ -1081,8 +1571,77 @@ def _check_png(state, size, colors, pad=0):
 
     pad is the width of the empty space on its left and right.
     """
+    used = tuple((k, colors[k]) for k in ("step", "border", "box", "field", "mark"))
+    return _png(_check_pixels(state, size, used, _scale), pad)
+
+
+def _png(pixels, pad=0):
+    """PNG of rows of RGBA bytes, with pad empty pixels on the left and right."""
     import struct
     import zlib
+
+    side = bytes(4 * pad)
+    data = b"".join(b"\0" + side + row + side for row in pixels)  # 0: PNG filter "none"
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    width = len(pixels[0]) // 4 + 2 * pad
+    header = struct.pack(">IIBBBBB", width, len(pixels), 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(
+        b"IDAT", zlib.compress(data)
+    ) + chunk(b"IEND", b"")
+
+
+def _stretched(pixels, width, height):
+    """A rounded square from _rounded_pixels made width x height by repeating its middle
+    column and row, which are straight edge. Tk fills a big button by tiling the middle
+    of its image, and a tiny middle means thousands of tiles: seconds for one page."""
+    size = len(pixels)
+    mid = size // 2
+    wide = []
+    for row in pixels:
+        wide.append(row[:mid * 4] + row[mid * 4:mid * 4 + 4] * (width - size + 1) + row[mid * 4 + 4:])
+    return tuple(wide[:mid] + [wide[mid]] * (height - size + 1) + wide[mid + 1:])
+
+
+@functools.lru_cache(maxsize=None)
+def _rounded_pixels(size, radius, line, fill, edge):
+    """Rows of RGBA bytes of a rounded square: fill inside an edge line wide (all in pixels;
+    colours as "#rrggbb"). Stretched from its middle, it makes a button of any size."""
+    def rgb(color):
+        return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+    fill, edge = rgb(fill), rgb(edge)
+
+    def inside(x, y, inset):
+        half, r = size / 2 - inset, radius - inset
+        dx, dy = abs(x - size / 2) - (half - r), abs(y - size / 2) - (half - r)
+        if dx > 0 and dy > 0:
+            return math.hypot(dx, dy) <= r
+        return max(dx, dy) <= r
+
+    steps = [(i + 0.5) / 4 for i in range(4)]  # 4 x 4 samples in each pixel
+    rows = []
+    for py in range(size):
+        data = bytearray()
+        for px in range(size):
+            hits = [
+                (fill if inside(px + a, py + b, line) else edge)
+                for a in steps for b in steps if inside(px + a, py + b, 0)
+            ]
+            n = len(hits) or 1
+            data += bytes(sum(c[i] for c in hits) // n for i in range(3))
+            data.append(255 * len(hits) // 16)
+        rows.append(bytes(data))
+    return tuple(rows)
+
+
+@functools.lru_cache(maxsize=None)
+def _check_pixels(state, size, color_items, scale):
+    """Rows of RGBA bytes of a tick box. Drawing them is slow, and switching themes asks
+    for the same few again, so they are kept."""
+    colors = dict(color_items)
 
     def rgb(name):
         return tuple(int(colors[name][i:i + 2], 16) for i in (1, 3, 5))
@@ -1090,7 +1649,7 @@ def _check_png(state, size, colors, pad=0):
     filled = state in (CHECKED, PARTLY)
     edge = rgb("step") if filled else rgb("border" if state == BLOCKED else "box")
     inside, mark = rgb("step") if filled else rgb("field"), rgb("mark")
-    line = 1.25 * _scale / size  # width of the border
+    line = 1.25 * scale / size  # width of the border
 
     def in_box(x, y, inset):
         """Whether a point is in the rounded square, shrunk by inset."""
@@ -1118,25 +1677,17 @@ def _check_png(state, size, colors, pad=0):
         return inside if in_box(x, y, 0.02 + line) else edge
 
     steps = [(i + 0.5) / 4 for i in range(4)]  # 4 x 4 samples in each pixel, for smooth edges
-    data = bytearray()
+    rows = []
     for py in range(size):
-        data.append(0)  # PNG filter type: none
-        data += bytes(4 * pad)
+        data = bytearray()
         for px in range(size):
             hits = [color((px + a) / size, (py + b) / size) for a in steps for b in steps]
             hits = [c for c in hits if c]
             n = len(hits) or 1
             data += bytes(sum(c[i] for c in hits) // n for i in range(3))
             data.append(255 * len(hits) // 16)
-        data += bytes(4 * pad)
-
-    def chunk(kind, body):
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-
-    header = struct.pack(">IIBBBBB", size + 2 * pad, size, 8, 6, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(
-        b"IDAT", zlib.compress(bytes(data))
-    ) + chunk(b"IEND", b"")
+        rows.append(bytes(data))
+    return tuple(rows)
 
 
 def _check_column(tree, root, on_heading):
@@ -1172,6 +1723,7 @@ def apply_theme(root, dark=False):
         if "vista" in style.theme_names():
             style.theme_use("vista")
     colors = DARK if dark else LIGHT
+    root.colors = colors
 
     # sv_ttk's fonts are sized in pixels, so they ignore display scaling, and come with
     # Windows 11 only. Sizes in points follow the scaling.
@@ -1195,6 +1747,10 @@ def apply_theme(root, dark=False):
     style.configure(
         "WarnLinkHover.TLabel", foreground=colors["warn"], font=("Segoe UI", 10, "underline")
     )
+    style.configure("Total.TLabel", font=("Segoe UI", 10, "bold"))
+    style.configure(  # the text shown in an empty list
+        "Empty.TLabel", font=("Segoe UI", 11), foreground=colors["hint"], background=colors["field"]
+    )
     style.configure("AppTitle.TLabel", font=("Segoe UI", 18, "bold"))
     style.configure("PageTitle.TLabel", font=("Segoe UI", 13, "bold"))
     style.configure("DialogOk.TLabel", font=("Segoe UI", 13, "bold"), foreground=colors["ok"])
@@ -1214,6 +1770,28 @@ def apply_theme(root, dark=False):
             bordercolor=colors["border"], lightcolor=colors["field"],
         )
         style.configure("Heading", padding=(_px(4), _px(3)))  # in line with the cells' text
+        # Headings drawn as plain boxes: the theme tiles a small image across each one,
+        # which makes every redraw of a list (each value typed) take much longer
+        if "Plain.Treeheading.cell" not in style.element_names():
+            style.element_create("Plain.Treeheading.cell", "from", "clam", "Treeheading.cell")
+        style.layout("Heading", [
+            ("Plain.Treeheading.cell", {"sticky": "nswe"}),
+            ("Treeheading.border", {"sticky": "nswe", "children": [
+                ("Treeheading.padding", {"sticky": "nswe", "children": [
+                    ("Treeheading.image", {"side": "right", "sticky": ""}),
+                    ("Treeheading.text", {"sticky": "we"})]})]}),
+        ])
+        rest, hovered, pressed = colors["heading"]
+        style.configure(  # raised, with only the dark edge drawn: a line between columns
+            "Heading", background=rest, bordercolor=colors["border"], lightcolor=rest,
+            darkcolor=colors["border"], relief="raised", borderwidth=1,
+        )
+        style.map("Heading", background=[("pressed", pressed), ("active", hovered)])
+        _button_style(root, colors)
+        try:
+            _wide_elements(root, dark)
+        except Exception:  # noqa: BLE001 - a different sv_ttk: keep its own (slower) look
+            pass
         style.map(
             "Treeview", background=[("selected", colors["selected"])],
             foreground=[("selected", colors["text"])],
@@ -1284,6 +1862,19 @@ def _one_line(text):
     return re.sub(r"\s+", " ", str(text)).strip()
 
 
+def _two_lines(text):
+    """Text of several words split into two lines of about the same length, for a narrow
+    heading: 'Active Plano Facings HZ' -> 'Active Plano\\nFacings HZ'."""
+    words = _one_line(text).split(" ")
+    if len(words) < 2:
+        return " ".join(words)
+    best = min(
+        range(1, len(words)),
+        key=lambda n: max(len(" ".join(words[:n])), len(" ".join(words[n:]))),
+    )
+    return " ".join(words[:best]) + "\n" + " ".join(words[best:])
+
+
 def _natural_key(text):
     """Sort key where numbers sort by value, so 'BREAK 9' comes before 'BREAK 24A'."""
     return [
@@ -1301,6 +1892,66 @@ def _link(label, command, style="Link"):
     return label
 
 
+def _empty_hint(tree, text):
+    """Show text in the middle of a list while it has no rows. text() gives the text, or
+    "" for none, so it can say why the list is empty."""
+    from tkinter import ttk
+
+    label = ttk.Label(tree, style="Empty.TLabel", justify="center")
+
+    def check():
+        if tree.winfo_ismapped():
+            message = "" if tree.get_children() else text()
+            if message:
+                label.configure(text=message)
+                label.place(relx=0.5, rely=0.45, anchor="center")
+            else:
+                label.place_forget()
+        tree.after(250, check)
+
+    check()
+
+
+def _read_busy(widget, read, path):
+    """read(path) with the hourglass shown over the window if the file is big enough
+    to take a while; showing it makes the window redraw, which a small file doesn't need."""
+    try:
+        if os.path.getsize(path) < 200_000:
+            return read(path)
+    except OSError:
+        return read(path)
+    root = widget.winfo_toplevel()
+    try:
+        root.tk_busy_hold()
+        root.update_idletasks()  # show it now: the read keeps Tk from drawing
+    except Exception:  # noqa: BLE001 - only the cursor
+        return read(path)
+    try:
+        return read(path)
+    finally:
+        root.tk_busy_forget()
+
+
+def _dark_switch(parent):
+    """The dark mode switch. All of them share root.dark_var, so they stay in step.
+    None when the modern theme isn't available (the Windows theme has no dark mode)."""
+    from tkinter import ttk
+
+    root = parent.winfo_toplevel()
+    if not root.themed:
+        return None
+
+    def switch():
+        root.dark = root.dark_var.get()
+        apply_theme(root, root.dark)
+        set_setting("dark", root.dark)
+
+    return ttk.Checkbutton(
+        parent, text="Dark mode", variable=root.dark_var, command=switch,
+        style="Switch.TCheckbutton",
+    )
+
+
 def _page(parent, title, go_home, step=None, go_step=None):
     """A task page: header, body that takes the spare space. Returns (frame, body).
 
@@ -1315,6 +1966,10 @@ def _page(parent, title, go_home, step=None, go_step=None):
     bar.grid(row=0, column=0, sticky="ew", pady=(0, 12))
     ttk.Button(bar, text="⌂ Home", command=go_home).pack(side="left")
     ttk.Label(bar, text=title, style="PageTitle.TLabel").pack(side="left", padx=12)
+    # Room for the dark mode switch, which sits over the top right corner of every page
+    room = getattr(bar.winfo_toplevel(), "switch_width", 0)
+    if room:
+        ttk.Frame(bar, width=room).pack(side="right", padx=(24, 0))
     if step is not None:
         for i in reversed(range(len(BW_STEPS))):
             label = ttk.Label(
@@ -1360,6 +2015,137 @@ def _footer(frm, text, command, go_back=None):
             command()
 
     return run, set_reason
+
+
+def _search_trace(entry, refresh, delay=200):
+    """A trace for a search box's variable that calls refresh(). While the user types in
+    the box it waits for a pause of delay ms, so a word typed quickly filters the list
+    once rather than once per letter (each refilling and redrawing the list), and the
+    letters show at once. Changes made elsewhere (a file loaded, the ✕) refresh at once."""
+    pending = {"id": None}
+
+    def run():
+        pending["id"] = None
+        refresh()
+
+    def changed(*_):
+        if pending["id"] is not None:
+            entry.after_cancel(pending["id"])
+            pending["id"] = None
+        try:
+            typing = entry.focus_get() is entry
+        except KeyError:  # focus in a widget Tk doesn't name, e.g. a list's popup
+            typing = False
+        if typing:
+            pending["id"] = entry.after(delay, run)
+        else:
+            refresh()
+
+    return changed
+
+
+def _delete_menu(tree, delete):
+    """Right-click a row for a menu that deletes it, or all the selected rows if it is
+    one of them. delete() deletes the selected rows."""
+    import tkinter as tk
+
+    def popup(event):
+        iid = tree.identify_row(event.y)
+        if not iid or not iid.isdigit():  # not a heading, group or "… more rows" line
+            return
+        if iid not in tree.selection():
+            tree.selection_set(iid)
+        tree.focus(iid)
+        rows = sum(1 for r in tree.selection() if r.isdigit())
+        menu = tk.Menu(tree, tearoff=False)
+        menu.add_command(
+            label="Delete row" if rows == 1 else f"Delete {rows} rows", command=delete
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    tree.bind("<Button-3>", popup, add="+")
+
+
+class CellBadges:
+    """Coloured boxes over one column's cells of a Treeview, which can only colour whole
+    rows. color_of(iid) gives the name of a (background, text) pair in the theme's
+    colours, or None for no box. Call update() after the list changes; it follows
+    scrolling and resizing by itself."""
+
+    def __init__(self, tree, color_of):
+        self.tree, self.color_of = tree, color_of
+        self.column = None  # the column's id; None shows no boxes
+        self.labels, self.pending = [], None
+        self.drawn = {}  # label -> what it shows and where, so unchanged ones are left alone
+        tree.bind("<Configure>", lambda e: self.update(), add="+")
+        tree.bind("<B1-Motion>", lambda e: self.update(), add="+")  # resizing a column
+        tree.bind("<ButtonRelease-1>", lambda e: self.update(), add="+")
+
+    def update(self):
+        if self.pending is None:
+            self.pending = self.tree.after_idle(self._draw)
+
+    def _label(self, n):
+        import tkinter as tk
+
+        while len(self.labels) <= n:
+            # A plain Tk label: many themed ones over a list are slow to draw
+            label = tk.Label(
+                self.tree, anchor="center", borderwidth=0, highlightthickness=0,
+                font="TkDefaultFont",
+            )
+            # Pass the mouse on to the list, so the row can still be clicked
+            for name in ("<Button-1>", "<Double-1>", "<Button-3>"):
+                label.bind(name, lambda e, l=label, name=name: self._forward(e, l, name))
+            label.bind("<MouseWheel>", lambda e: self.tree.event_generate(
+                "<MouseWheel>", delta=e.delta, x=0, y=0
+            ))
+            self.labels.append(label)
+        return self.labels[n]
+
+    def _forward(self, event, label, name):
+        x, y = label.winfo_x() + event.x, label.winfo_y() + event.y
+        self.tree.event_generate(
+            name, x=x, y=y, rootx=self.tree.winfo_rootx() + x,
+            rooty=self.tree.winfo_rooty() + y, state=event.state,
+        )
+
+    def _draw(self):
+        self.pending = None
+        tree, used = self.tree, 0
+        colors = getattr(tree._root(), "colors", LIGHT)
+        if self.column is not None and tree.winfo_ismapped():
+            seen = False
+            for iid in tree.get_children():
+                box = tree.bbox(iid, self.column)
+                if not box:
+                    if seen:
+                        break  # below the visible rows
+                    continue
+                seen = True
+                color = self.color_of(iid)
+                if not color:
+                    continue
+                x, y, w, h = box
+                label = self._label(used)
+                used += 1
+                background, text = colors[color]
+                inset = _px(3)
+                look = (
+                    tree.set(iid, self.column), background, text,
+                    x + inset, y + 1, max(w - 2 * inset, 1), h - 2,
+                )
+                if self.drawn.get(label) != look:  # each change makes the list redraw
+                    label.configure(text=look[0], background=look[1], foreground=look[2])
+                    label.place(x=look[3], y=look[4], width=look[5], height=look[6])
+                    self.drawn[label] = look
+        for label in self.labels[used:]:
+            if self.drawn.pop(label, None) is not None:
+                label.place_forget()
 
 
 def _scrollbar(widget, orient, row, column, on_scroll=None):
@@ -1746,32 +2532,57 @@ class CellEditor:
     """Entry placed over a Treeview cell to change its value.
 
     on_done(iid, column, text) is called when it closes, with None as the text if the
-    user cancelled.
+    user cancelled. With on_move, Enter and Down apply the value and then call
+    on_move(iid, column, 1), and Up calls on_move(iid, column, -1), so the caller can
+    open the cell below or above; not if on_done returned False. on_type(iid, column,
+    text) is called each time the text changes, before it is applied.
     """
 
-    def __init__(self, tree, on_done, justify="left"):
-        self.tree, self.on_done, self.justify = tree, on_done, justify
+    def __init__(self, tree, on_done, justify="left", on_move=None, on_type=None):
+        self.tree, self.on_done, self.justify, self.on_move = tree, on_done, justify, on_move
+        self.on_type = on_type
         self.entry = self.cell = None
         for event in ("<Configure>", "<Unmap>"):
             tree.bind(event, lambda e: self.close(), add="+")
 
     def open(self, iid, column, text):
-        from tkinter import ttk
+        import tkinter as tk
 
         tree = self.tree
         self.close()
         if not tree.exists(iid):
             return
+        before = tree.yview()
         tree.see(iid)
-        tree.update_idletasks()
         bbox = tree.bbox(iid, column)
+        if not bbox or tree.yview() != before:
+            # Scrolled to show it: lay the list out first. Not otherwise, as it redraws
+            # the list, which makes typing a value and pressing Down feel slow.
+            tree.update_idletasks()
+            bbox = tree.bbox(iid, column)
         if not bbox:
             return  # scrolled out of sight sideways
         x, y, w, h = bbox
         left = max(x, 0)
-        entry = ttk.Entry(tree, justify=self.justify, style="Cell.TEntry")
-        entry.insert(0, text)
+        var = tk.StringVar(tree, value=text)
+        # A coloured box with a thick accent border, so the cell being changed stands out
+        colors = getattr(tree._root(), "colors", LIGHT)
+        entry = tk.Entry(
+            tree, justify=self.justify, textvariable=var, relief="flat", borderwidth=0,
+            font=("Segoe UI", 10, "bold"), background=colors["edit"],
+            foreground=colors["text"], insertbackground=colors["text"],
+            selectbackground=colors["selected"], selectforeground=colors["text"],
+            highlightthickness=_px(2), highlightcolor=colors["step"],
+            highlightbackground=colors["step"],
+        )
+        entry.var = var  # kept with the entry, which only holds its name
         entry.select_range(0, "end")
+        if self.on_type:
+            def typed(*_):
+                if self.entry is entry:
+                    self.on_type(iid, column, var.get().strip())
+
+            var.trace_add("write", typed)
         entry.place(x=left, y=y, width=min(x + w, tree.winfo_width()) - left, height=h)
         self.entry, self.cell = entry, (iid, column)
 
@@ -1785,7 +2596,20 @@ class CellEditor:
             if self.entry is entry and entry.focus_get() not in (None, entry):
                 self.close()
 
-        entry.bind("<Return>", lambda e: done(True))
+        def move(step):
+            cell = self.cell
+            ok = self.close()
+            tree.focus_set()
+            if ok is not False:
+                self.on_move(*cell, step)
+            return "break"
+
+        if self.on_move:
+            entry.bind("<Return>", lambda e: move(1))
+            entry.bind("<Down>", lambda e: move(1))
+            entry.bind("<Up>", lambda e: move(-1))
+        else:
+            entry.bind("<Return>", lambda e: done(True))
         entry.bind("<Tab>", lambda e: done(True))
         entry.bind("<Escape>", lambda e: done(False))
         entry.bind("<FocusOut>", lambda e: tree.after(50, left_entry))
@@ -1834,6 +2658,7 @@ class RowsTable:
         self.tree.bind("<Button-1>", self._clicked, add="+")
         self.tree.bind("<Double-1>", self._double_clicked)
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
+        _delete_menu(self.tree, self.delete_selected)
         self.tree.bind("<Control-z>", lambda e: self.undo())
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_buttons())
 
@@ -2142,22 +2967,13 @@ def build_home_page(parent, root, open_page):
          "Take out the PLUs in one Excel/CSV file from another; save as CSV or XLSX."),
         ("tickets", "Catalogue tickets",
          "Split a catalogue file into tickets to print and items to remove, using an export's SOH."),
+        ("export", "Order from export",
+         "Check and change the order quantities of an exported order, with days on hand."),
     ):
         ttk.Button(frm, text=label, style="Big.TButton", command=lambda p=page: open_page(p)).pack(
             fill="x", pady=(8, 0)
         )
         ttk.Label(frm, text=blurb, style="Hint.TLabel").pack(anchor="w", pady=(2, 4))
-    if root.themed:
-        dark = tk.BooleanVar(value=root.dark)
-
-        def switch():
-            root.dark = dark.get()
-            apply_theme(root, root.dark)
-            set_setting("dark", root.dark)
-
-        ttk.Checkbutton(
-            page_frm, text="Dark mode", variable=dark, command=switch, style="Switch.TCheckbutton"
-        ).place(relx=1, rely=1, anchor="se")
     ttk.Label(page_frm, text=f"Version {APP_VERSION}", style="Hint.TLabel").place(
         relx=0, rely=1, anchor="sw"
     )
@@ -2268,6 +3084,8 @@ def build_plu_page(parent, root, go_home):
     in_entry.grid(row=0, column=1, sticky="ew", padx=6)
     ttk.Button(file_box, text="Browse…", command=browse_input).grid(row=0, column=2)
     file_rows = RowsTable(file_box, 6, lambda: file_edited(), pick)
+    _empty_hint(file_rows.tree, lambda: "" if in_var.get().strip() else
+                "Choose a file with Browse…, or drop it onto this window.")
     file_rows.frame.grid(row=1, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
     file_foot = ttk.Frame(file_box)
     file_foot.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
@@ -2310,7 +3128,7 @@ def build_plu_page(parent, root, go_home):
         rows, error, stamp = [], "", file_stamp(path)
         if os.path.isfile(path):
             try:
-                rows = [r for r in read_rows(path) if any(str(c).strip() for c in r)]
+                rows = [r for r in _read_busy(root, read_rows, path) if any(str(c).strip() for c in r)]
             except PermissionError:
                 error = "Could not open the file. Is it open in Excel?"
             except Exception as e:  # noqa: BLE001
@@ -2653,7 +3471,7 @@ def build_remove_page(parent, root, go_home):
             rows, error, stamp = [], "", file_stamp(path)
             if os.path.isfile(path):
                 try:
-                    rows = [r for r in read_rows(path) if any(str(c).strip() for c in r)]
+                    rows = [r for r in _read_busy(root, read_rows, path) if any(str(c).strip() for c in r)]
                 except PermissionError:
                     error = "Could not open the file. Is it open in Excel?"
                 except Exception as e:  # noqa: BLE001
@@ -2882,7 +3700,7 @@ def build_tickets_page(parent, root, go_home):
             rows, error = [], ""
             if os.path.isfile(path):
                 try:
-                    rows = read_rows(path)
+                    rows = _read_busy(root, read_rows, path)
                 except PermissionError:
                     error = f"Could not open the {name}. Is it open in Excel?"
                 except Exception as e:  # noqa: BLE001
@@ -3166,6 +3984,8 @@ def build_bw_page(parent, root, go_home, go_next):
         selectmode="none", displaycolumns=("section", "dates", "supplier", "items", "preview"),
     )
     _check_column(tree, root, lambda: set_all(not state["shown"] or not all_shown_selected()))
+    _empty_hint(tree, lambda: "No sections match the search and supplier." if state["sections"]
+                else "Choose a B&W flight file with Browse…, or drop it onto this window.")
     headings = {
         "section": ("Section", "w"), "dates": ("Display dates", "w"),
         "supplier": ("Supplier", "w"), "items": ("Items", "center"),
@@ -3179,13 +3999,19 @@ def build_bw_page(parent, root, go_home, go_next):
     tree.grid(row=0, column=0, sticky="nsew")
     _scrollbar(tree, "vertical", 0, 1)
     def recolor(colors):
-        tree.tag_configure("on", background=colors["on"])
-        tree.tag_configure("group", background=colors["section"], font=("Segoe UI", 10, "bold"))
+        _group_colors(tree, colors)
 
     root.on_theme.append(recolor)
     def category_of(idx):
         """Index into state["categories"] of the group a section is listed under."""
         return state["categories"].index(state["group_of"][idx])
+
+    def color_of(idx):
+        """A section is coloured as its category, or on its own if the file has none."""
+        try:
+            return category_of(idx)
+        except (IndexError, ValueError):
+            return idx
 
     def default_selection(sections, rules):
         """The sections ticked when a file is opened: by the category rules, or all of
@@ -3213,7 +4039,8 @@ def build_bw_page(parent, root, go_home, go_next):
         on = idx in state["selected"]
         box = CHECKED if on else UNCHECKED
         tree.set(str(idx), "check", box)
-        tree.item(str(idx), image=root.checks[box], tags=("on",) if on else ())
+        tags = (_group_tag("row", color_of(idx)),) if on else ()
+        tree.item(str(idx), image=root.checks[box], tags=tags)
 
     def refresh_group(cat):
         iid = f"c{cat}"
@@ -3223,7 +4050,7 @@ def build_bw_page(parent, root, go_home, go_next):
         box = box_state(ids)
         arrow = "▸" if cat in state["collapsed"] else "▾"
         picked = sum(i in state["selected"] for i in ids)
-        tree.item(iid, image=root.checks[box], tags=("group",), values=(
+        tree.item(iid, image=root.checks[box], tags=(_group_tag("head", cat),), values=(
             box, f"{arrow}  {state['categories'][cat]}", "", f"{picked} of {len(ids)} selected",
             sum(len(state["sections"][i].items) for i in ids), "",
         ))
@@ -3450,7 +4277,7 @@ def build_bw_page(parent, root, go_home, go_next):
     # --- loading
     def load(path):
         try:
-            sections = load_bw_sections(path)
+            sections = _read_busy(root, load_bw_sections, path)
         except ExtractError as e:
             messagebox.showerror(APP_NAME, str(e))
             return
@@ -3506,8 +4333,8 @@ def build_bw_page(parent, root, go_home, go_next):
         frm, "Next →",
         lambda: go_next(in_var.get(), [state["sections"][i] for i in sorted(state["selected"])]),
     )
-    for var in (search_var, supplier_var):
-        var.trace_add("write", refresh_view)
+    search_var.trace_add("write", _search_trace(search_entry, refresh_view))
+    supplier_var.trace_add("write", refresh_view)
     group_check.grid_remove()  # until a file with categories is loaded
     refresh_view()
     return Page(frm, run, go_home, load)
@@ -3603,7 +4430,7 @@ def build_bw_stock_page(parent, root, go_home, go_back, go_next, go_step=None):
 
     def load(path):
         try:
-            rows = read_rows(path)
+            rows = _read_busy(root, read_rows, path)
             parse_stock_rows(rows)
         except ExtractError as e:
             messagebox.showerror(APP_NAME, str(e))
@@ -3837,10 +4664,9 @@ def build_bw_review_page(parent, root, go_home, go_back, go_step=None):
     _scrollbar(tree, "horizontal", 1, 0, lambda: finish_edit())
 
     def recolor(colors):
-        tree.tag_configure("on", background=colors["on"])
         tree.tag_configure("off", foreground=colors["off"])
         tree.tag_configure("failed", foreground=colors["warn"])
-        tree.tag_configure("section", background=colors["section"], font=("Segoe UI", 10, "bold"))
+        _group_colors(tree, colors)
 
     root.on_theme.append(recolor)
 
@@ -3888,7 +4714,10 @@ def build_bw_review_page(parent, root, go_home, go_back, go_step=None):
         item = state["items"][idx]
         if tree.exists(str(idx)):
             box = CHECKED if item.include else BLOCKED if item.qty is None else UNCHECKED
-            tag = "on" if item.include else "failed" if item.status == FAILED else "off"
+            tag = (
+                _group_tag("row", item.section) if item.include
+                else "failed" if item.status == FAILED else "off"
+            )
             tree.item(str(idx), values=row_values(item), image=root.checks[box], tags=(tag,))
 
     def refresh_row(idx):
@@ -3930,7 +4759,8 @@ def build_bw_review_page(parent, root, go_home, go_back, go_step=None):
             + (f"   ·   {dates}" if dates else ""),
         )
         tree.item(
-            iid, values=list(values.values()), image=root.checks[box], tags=("section",)
+            iid, values=list(values.values()), image=root.checks[box],
+            tags=(_group_tag("head", section),),
         )
 
     def update_totals():
@@ -4297,8 +5127,8 @@ def build_bw_review_page(parent, root, go_home, go_back, go_step=None):
 
     run, set_reason = _footer(frm, "Generate", generate, go_back)
     out_var.trace_add("write", lambda *_: update_totals())
-    for var in (search_var, section_var):
-        var.trace_add("write", refresh)
+    search_var.trace_add("write", _search_trace(search_entry, refresh))
+    section_var.trace_add("write", refresh)
     update_totals()
 
     def start(flight, sections, table, planogram, threshold, stock_path):
@@ -4340,6 +5170,781 @@ def build_bw_review_page(parent, root, go_home, go_back, go_step=None):
     return Page(frm, run, go_back, None, start)
 
 
+def build_export_page(parent, root, go_home):
+    """Open an exported order, change its order quantities and save a PLU, QTY CSV."""
+    import subprocess
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    frm, body = _page(parent, "Order from export", go_home)
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(2, weight=1)
+    in_var, out_var, search_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
+    hint_var, total_var, notes_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
+    ALL_SUPPLIERS = "All suppliers"
+    supplier_var = tk.StringVar(value=ALL_SUPPLIERS)
+    HINT = (f"Click an {ORDER_QTY_HEADER} (✎) to change it  ·  Enter / ↑ ↓ move between "
+            f"rows  ·  Ctrl/Shift + click selects rows  ·  Del removes them  ·  "
+            f"Click a heading to sort")
+    state = {
+        "table": None, "path": "", "auto_out": "",
+        "shown": [],  # indexes of the items listed, in display order
+        "sort": (None, False),  # column index or None (file order), descending
+        # Each step: [(item index, "qty", Order Quantity before) or (item index, "deleted", None)]
+        "undo": [],
+        "natural": [],  # per column: (width wanted for the values, for the heading)
+        "pos": {},  # item index -> place in the list, for the stripes
+    }
+
+    # --- input
+    in_row = ttk.Frame(body)
+    in_row.grid(row=0, column=0, sticky="ew")
+    in_row.columnconfigure(1, weight=1)
+    ttk.Label(in_row, text="Exported file:").grid(row=0, column=0, sticky="w")
+    in_entry = _path_entry(in_row, in_var)
+    in_entry.grid(row=0, column=1, sticky="ew", padx=6)
+    ttk.Button(in_row, text="Browse…", command=lambda: browse_input()).grid(row=0, column=2)
+    ttk.Label(
+        in_row, style="Hint.TLabel",
+        text=f"Needs {', '.join(EXPORT_HEADERS[:-1])} and {EXPORT_HEADERS[-1]} columns.",
+    ).grid(row=1, column=1, sticky="w", padx=6)
+    in_var.trace_add("write", lambda *_: _show_end(in_entry))
+
+    tools = ttk.Frame(body)
+    tools.grid(row=1, column=0, sticky="ew", pady=(12, 8))
+    tools.columnconfigure(0, weight=1)
+
+    # Filters: which rows are listed (and saved)
+    find_box = ttk.LabelFrame(tools, text=" Show ", padding=(_px(10), _px(4), _px(10), _px(8)))
+    find_box.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+    find_box.columnconfigure(1, weight=1)
+    ttk.Label(find_box, text="Search:").grid(row=0, column=0)
+    search_entry = ttk.Entry(find_box, textvariable=search_var)
+    search_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+    search_entry.bind("<Return>", lambda e: "break")  # filter only, don't save
+    search_entry.bind("<Escape>", lambda e: search_var.set("") or "break")
+    clear_btn = ttk.Button(find_box, text="✕", width=3, command=lambda: search_var.set(""))
+    clear_btn.grid(row=0, column=2, padx=(4, 16))
+    search_var.trace_add("write", _search_trace(search_entry, lambda: refresh()))
+    ttk.Label(find_box, text="Supplier:").grid(row=0, column=3)
+    supplier_box = ttk.Combobox(
+        find_box, textvariable=supplier_var, state="disabled", width=20, height=15,
+        values=(ALL_SUPPLIERS,),
+    )
+    supplier_box.grid(row=0, column=4, padx=(6, 0))
+    supplier_var.trace_add("write", lambda *_: refresh())
+
+    # Set the order quantities for a Days On Hand
+    days_box = ttk.LabelFrame(
+        tools, text=" Set order quantities ", padding=(_px(10), _px(4), _px(10), _px(8))
+    )
+    days_box.grid(row=0, column=1, sticky="nsew")
+    days_var = tk.StringVar(value=str(TARGET_DAYS))
+    ttk.Label(days_box, text=f"Target {DAYS_ON_HAND_HEADER.lower()}:").grid(row=0, column=0)
+    days_entry = ttk.Entry(days_box, textvariable=days_var, width=5, justify="center")
+    days_entry.grid(row=0, column=1, padx=6)
+    days_entry.bind("<Return>", lambda e: apply_days() or "break")  # don't save
+    apply_btn = ttk.Button(
+        days_box, text="Apply to all", style="Accent.TButton", command=lambda: apply_days()
+    )
+    apply_btn.grid(row=0, column=2)
+    none_btn = ttk.Button(days_box, text="Select none", command=lambda: select_none())
+    none_btn.grid(row=0, column=3, padx=(6, 0))
+    undo_btn = ttk.Button(days_box, text="↶ Undo", command=lambda: undo())
+    undo_btn.grid(row=0, column=4, padx=(6, 0))
+    ttk.Label(
+        days_box, style="Hint.TLabel",
+        text=f"{DAYS_ON_HAND_HEADER} = ({ORDER_QTY_HEADER} + {SOH_HEADER} + {ON_ORDER_LABEL}) ÷ "
+             f"({EXP_HEADER} ÷ {DAYS_PER_EXP}), rounded up",
+    ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+
+    # --- the editor
+    list_box = ttk.Frame(body)
+    list_box.grid(row=2, column=0, sticky="nsew")
+    list_box.columnconfigure(0, weight=1)
+    list_box.rowconfigure(0, weight=1)
+    tree = ttk.Treeview(list_box, show="headings", height=8, selectmode="extended")
+    # The heading row is as high as the hidden #0 heading: two lines, so long headings
+    # can wrap. The height is only worked out when the style is set, so set it again.
+    tree.heading("#0", text="\n")
+    tree.configure(style="Treeview")
+    tree.grid(row=0, column=0, sticky="nsew")
+    _empty_hint(tree, lambda: "No items match the search and supplier." if state["table"]
+                else "Choose an exported order file with Browse…, or drop it onto this window.")
+    # Days On Hand coloured: yellow below the range, green in it, red above
+    badges = CellBadges(tree, lambda iid: days_band(state["table"].items[int(iid)].days))
+    # An open entry doesn't scroll with the list, so close it
+    _scrollbar(tree, "vertical", 0, 1, lambda: (editor.close(), badges.update()))
+    _scrollbar(tree, "horizontal", 1, 0, lambda: (editor.close(), badges.update()))
+
+    def recolor(colors):
+        badges.update()
+        # Striped rows; changed rows tinted; rows not being ordered greyed out
+        tree.tag_configure("stripe", background=colors["stripe"])
+        tree.tag_configure("changed", background=colors["on"])
+        tree.tag_configure("none", foreground=colors["off"])
+
+    root.on_theme.append(recolor)
+
+    info_row = ttk.Frame(body)
+    info_row.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+    info_row.columnconfigure(0, weight=1)
+    status_var = tk.StringVar()
+    ttk.Label(info_row, textvariable=total_var, style="Total.TLabel").grid(
+        row=0, column=0, sticky="w"
+    )
+    ttk.Label(info_row, textvariable=status_var, style="Hint.TLabel").grid(
+        row=0, column=1, sticky="e"
+    )
+    hint_lbl = ttk.Label(info_row, textvariable=hint_var, style="Hint.TLabel")
+    hint_lbl.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+    notes_lbl = ttk.Label(info_row, textvariable=notes_var, style="Hint.TLabel")
+    notes_lbl.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+
+    def wrap_labels(event):
+        for label in (hint_lbl, notes_lbl):  # long messages go onto more lines
+            label.configure(wraplength=max(event.width - _px(4), _px(200)))
+
+    info_row.bind("<Configure>", wrap_labels, add="+")
+
+    def hint(text="", warn=False):
+        if not text:
+            table = state["table"]
+            if table is None:
+                text = "You can also drop a file onto this window." if root.can_drop else ""
+            else:
+                text = HINT
+        hint_var.set(text)
+        hint_lbl.configure(style="Warn.TLabel" if warn else "Hint.TLabel")
+
+    def show_notes():
+        """What loading the file changed: rows left out, quantities rounded, columns added."""
+        table, notes = state["table"], []
+        if table is not None:
+            if table.on_order_out:
+                notes.append(f"{_plural(table.on_order_out, 'row')} left out because they are "
+                             f"already on order ({ON_ORDER_LABEL} isn't 0)")
+            if table.removed:
+                notes.append(f"{_plural(table.removed, 'row')} left out because "
+                             f"{DAYS_ON_HAND_HEADER} can't be worked out ({SOH_HEADER} is ? "
+                             f"or {EXP_HEADER} is 0)")
+            notes.append(f"{ORDER_QTY_HEADER} set to bring {DAYS_ON_HAND_HEADER} as close to "
+                         f"{TARGET_DAYS} as it can (whole {MULTIPLE_LOCK_HEADER}s, at least one)")
+            if table.added:
+                notes.append(f"no {' or '.join(table.added)} column in the file, so "
+                             f"{'it was' if len(table.added) == 1 else 'they were'} added")
+        text = ".  ".join(notes)
+        notes_var.set(text[:1].upper() + text[1:] + ("." if text else ""))
+
+    # --- display
+    def row_values(item):
+        table = state["table"]
+        values = list(item.cells)
+        values[table.qty] = "" if item.qty is None else _format_qty(item.qty)
+        return values
+
+    def draw_row(idx):
+        item = state["table"].items[idx]
+        if tree.exists(str(idx)):
+            tags = []
+            if item.changed:
+                tags.append("changed")
+            elif state["pos"].get(idx, 0) % 2:
+                tags.append("stripe")
+            if not item.qty or item.qty <= 0:
+                tags.append("none")
+            tree.item(str(idx), values=row_values(item), tags=tags)
+            badges.update()
+
+    def redraw_all():
+        """Draw every listed row again, e.g. so the stripes alternate after rows go."""
+        state["pos"] = {idx: n for n, idx in enumerate(state["shown"])}
+        for idx in state["shown"]:
+            draw_row(idx)
+
+    def heading_lines(label, arrow):
+        """A heading on up to two lines, the arrow on the shorter one so it takes no room."""
+        lines = _two_lines(label).split("\n")
+        shorter = min(range(len(lines)), key=lambda n: len(lines[n]))
+        lines[shorter] += arrow
+        return lines
+
+    def heading_text(i):
+        """A column's heading, with the sort arrow if sorted by it."""
+        col, descending = state["sort"]
+        arrow = (" ▼" if descending else " ▲") if i == col else ""
+        return "\n".join(heading_lines(heading_label(i), arrow))
+
+    def heading_label(i):
+        """The column's name; the one column that can be changed is marked ✎."""
+        table = state["table"]
+        return f"✎ {table.headers[i]}" if i == table.qty else table.headers[i]
+
+    def setup_columns():
+        """Make the list's columns for a newly read table."""
+        from tkinter import font
+
+        table = state["table"]
+        badges.column = f"c{table.days}"
+        names = font.names()
+        cell_font = font.nametofont("TkDefaultFont")
+        head_font = font.nametofont("TkHeadingFont" if "TkHeadingFont" in names else "TkDefaultFont")
+        ids = [f"c{i}" for i in range(len(table.headers))]
+        tree.configure(columns=ids, displaycolumns=ids)
+        natural = []
+        sample = [row_values(it) for it in table.items[:500]]
+        for i in range(len(table.headers)):
+            # Measuring text is slow; the widest is nearly always among the longest
+            longest = sorted({str(r[i]) for r in sample}, key=len, reverse=True)[:5]
+            content = max((cell_font.measure(v) for v in longest), default=0)
+            heading = max(
+                head_font.measure(line) for line in heading_lines(heading_label(i), " ▼")
+            )
+            natural.append((content + _px(16), heading + _px(14)))
+            numeric = table.numeric[i] or i in (table.qty, table.days)
+            tree.column(
+                ids[i], minwidth=_px(20), stretch=False,
+                anchor="center" if numeric and i != table.plu else "w",
+            )
+            tree.heading(ids[i], command=lambda c=i: sort_by(c))
+        state["natural"] = natural
+        fit_columns()
+
+    def fit_columns(_=None):
+        """Size the columns to fill the list's width, so all of them show without scrolling.
+
+        Each column gets what its values and heading need when there is room. When there
+        isn't, the text columns (descriptions ...) give up space down to a minimum, then
+        the headings of the other columns are cut short.
+        """
+        table, natural = state["table"], state["natural"]
+        if table is None or not natural:
+            return
+        space = tree.winfo_width() - _px(4)
+        if space <= 1:
+            return
+        full = [max(c, h) for c, h in natural]
+        text_cols = [i for i in range(len(natural)) if not table.numeric[i] and i != table.plu]
+        if sum(full) <= space:
+            widths = full
+            extra = space - sum(widths)
+            grow = text_cols or list(range(len(widths)))
+            total = sum(natural[i][0] for i in grow) or 1
+            for i in grow:  # spare room goes to the text columns, the wider the more
+                widths[i] += int(extra * natural[i][0] / total)
+        else:
+            widths = list(full)
+            others = [i for i in range(len(widths)) if i not in text_cols]
+            # Text columns share what the others leave, in proportion to their width,
+            # down to a minimum
+            least = [min(_px(90), full[i]) for i in text_cols]
+            room = space - sum(full[i] for i in others)
+            if room < sum(least):
+                widths = [natural[i][0] if i in others else full[i] for i in range(len(full))]
+                for n, i in enumerate(text_cols):
+                    widths[i] = least[n]
+                # The others' headings are cut short, in proportion to how much they want
+                room = space - sum(least)
+                values = sum(widths[i] for i in others)
+                want = {i: full[i] - widths[i] for i in others}
+                share = min(max(room - values, 0) / (sum(want.values()) or 1), 1)
+                for i in others:
+                    widths[i] += int(want[i] * share)
+            else:
+                # The description first, as far as the others' minimum allows
+                lowest = dict(zip(text_cols, least))
+                first = [i for i in text_cols
+                         if _header_key(table.headers[i]) == _header_key(DESCRIPTION_HEADER)][:1]
+                for i in first:
+                    widths[i] = min(full[i], room - sum(v for j, v in lowest.items() if j != i))
+                    room -= widths[i]
+                # The other text columns: their minimum, then a share of what's left
+                rest = [i for i in text_cols if i not in first]
+                spare = room - sum(lowest[i] for i in rest)
+                want = sum(full[i] - lowest[i] for i in rest) or 1
+                for i in rest:
+                    widths[i] = lowest[i] + int((full[i] - lowest[i]) * min(spare / want, 1))
+        # Whatever is still too wide comes off the widest columns
+        excess = sum(widths) - space
+        while excess > 0:
+            i = max(range(len(widths)), key=widths.__getitem__)
+            cut = min(excess, widths[i] - _px(20), max(widths[i] // 10, 1))
+            if cut <= 0:
+                break  # too narrow a window for all the columns: it scrolls
+            widths[i] -= cut
+            excess -= cut
+        for i, width in enumerate(widths):
+            tree.column(f"c{i}", width=max(width, _px(20)))
+
+    tree.bind("<Configure>", fit_columns, add="+")
+
+    def sort_key(col):
+        """Key for sorting by a column: None for blanks, which go last either way."""
+        table = state["table"]
+
+        def key(idx):
+            item = table.items[idx]
+            if col == table.qty:
+                return None if item.qty is None else (0, item.qty)
+            if col == table.days:
+                return None if item.days is None else (0, item.days)
+            text = item.cells[col]
+            if not text:
+                return None
+            number = _to_number(text)
+            # Numbers by value, then text such as '?'
+            return (0, number) if number is not None else (1, _natural_key(text))
+
+        return key
+
+    def found(item):
+        table = state["table"]
+        if item.deleted:
+            return False
+        supplier = supplier_var.get()
+        if (table.supplier is not None and supplier != ALL_SUPPLIERS
+                and item.cells[table.supplier] != supplier):
+            return False
+        text = " ".join(item.cells).upper()
+        return all(word in text for word in search_var.get().upper().split())
+
+    def refresh(*_, keep_place=False):
+        """List the items that pass the search and supplier filter, in the chosen order."""
+        editor.close()
+        place = tree.yview()[0]
+        tree.delete(*tree.get_children())
+        table = state["table"]
+        if table is None:
+            state["shown"] = []
+            update_totals()
+            return
+        shown = [i for i, item in enumerate(table.items) if found(item)]
+        col, descending = state["sort"]
+        if col is not None:
+            keys = {i: sort_key(col)(i) for i in shown}
+            rest = sorted((i for i in shown if keys[i] is not None), key=keys.get, reverse=descending)
+            shown = rest + [i for i in shown if keys[i] is None]
+        state["shown"] = shown
+        for i in range(len(table.headers)):
+            tree.heading(f"c{i}", text=heading_text(i), anchor=tree.column(f"c{i}", "anchor"))
+        for idx in shown:
+            tree.insert("", "end", iid=str(idx))
+        redraw_all()
+        tree.yview_moveto(place if keep_place else 0)
+        update_totals()
+
+    def sort_by(col):
+        """Sort up, then down, then back to the file's order."""
+        editor.close()
+        prev, descending = state["sort"]
+        if col != prev:
+            state["sort"] = (col, False)
+        elif not descending:
+            state["sort"] = (col, True)
+        else:
+            state["sort"] = (None, False)
+        refresh()
+
+    def update_totals():
+        table = state["table"]
+        undo_btn.state(["!disabled" if state["undo"] else "disabled"])
+        update_apply()
+        apply_btn.state(["!disabled" if table is not None else "disabled"])
+        if table is None:
+            total_var.set("")
+            status_var.set("")
+            update_ready()
+            return
+        shown = state["shown"]
+        lines = export_order_lines(table, shown)
+        ordered = [table.items[n] for n in shown if table.items[n].qty and table.items[n].qty > 0]
+        units = sum(i.qty for i in ordered)
+        total = f"{_plural(len(lines), 'item')} to order  ·  {_format_qty(round(units, 6))} units"
+        if table.cost is not None:  # what the order costs, from the Unit Cost column
+            costs = [_to_number(i.cells[table.cost]) for i in ordered]
+            value = sum(c * i.qty for c, i in zip(costs, ordered) if c is not None)
+            total += f"  ·  ${value:,.2f}"
+        total_var.set(total)
+        suggest_out(ordered)
+        deleted = sum(i.deleted for i in table.items)
+        changed = sum(i.changed and not i.deleted for i in table.items)
+        hidden = len(table.items) - deleted - len(shown)
+        status_var.set("  ·  ".join(
+            text for n, text in (
+                (len(shown), f"{len(shown):,} of {len(table.items) - deleted:,} rows listed"
+                 if hidden else ""),
+                (changed, f"{changed:,} changed"), (deleted, f"{deleted:,} deleted"),
+            ) if n and text
+        ))
+        update_ready()
+
+    def suggest_out(ordered):
+        """Name the order file after the exported file and the suppliers ordered from:
+        the one picked in the filter, else those of the items with a quantity.
+        A name the user chose is kept."""
+        table = state["table"]
+        if supplier_var.get() != ALL_SUPPLIERS:
+            suppliers = [supplier_var.get()]
+        elif table.supplier is not None:
+            suppliers = list({i.cells[table.supplier] for i in ordered if not i.deleted})
+        else:
+            suppliers = []
+        suggested = os.path.normpath(default_export_order_path(state["path"], suppliers))
+        if not out_var.get().strip() or out_var.get().strip() == state["auto_out"]:
+            state["auto_out"] = suggested
+            out_var.set(suggested)
+        else:
+            state["auto_out"] = suggested
+
+    # --- changing values
+    def editable():
+        return (state["table"].qty,)  # only the Order Quantity can be changed
+
+    def start_edit(idx, col=None):
+        """Open the editor on an item's Order Quantity."""
+        editor.close()
+        table = state["table"]
+        col = table.qty
+        item = table.items[idx]
+        editor.open(str(idx), f"c{col}", row_values(item)[col])
+        step = lock_step(item.lock)
+        lock = f" It goes up to a multiple of {step}." if step > 1 else ""
+        hint("Type a whole number. Clear it or type 0 to leave the item out." + lock)
+
+    def check(item, col, text):
+        """What typing text in a column means: (value, message, problem).
+
+        value is the Order Quantity (None for blank) or the cell's new text; problem is
+        True when the text can't be used, and message then says why.
+        """
+        table = state["table"]
+        name, value = table.headers[col], _to_number(text)
+        if col == table.qty:
+            if not text:
+                return None, "", False
+            if value is None or value < 0 or value != int(value):
+                return None, f"'{text}' isn't a whole number, so the quantity wasn't changed.", True
+            step = lock_step(item.lock)
+            qty = round_to_lock(int(value), step)
+            if qty == value:
+                return qty, "", False
+            return qty, (f"{text} isn't a multiple of the {MULTIPLE_LOCK_HEADER} "
+                         f"({_format_qty(item.lock)}), so it was rounded up to {qty}."), False
+        if value is None:
+            return None, f"'{text}' isn't a number, so the {name} wasn't changed.", True
+        if col == table.exp and value <= 0:
+            return None, (f"The {name} must be above 0 to work out {DAYS_ON_HAND_HEADER}, "
+                          f"so it wasn't changed."), True
+        return _format_qty(round(value, 6)), "", False  # blank is 0
+
+    def preview(iid, column, text):
+        """While a value is being typed: show the Days On Hand it would give."""
+        table, idx, col = state["table"], int(iid), int(column[1:])
+        item = table.items[idx]
+        value, _, problem = check(item, col, text)
+        days = ""
+        if not problem:
+            qty, cells = item.qty, list(item.cells)
+            if col == table.qty:
+                qty = value
+            else:
+                cells[col] = value
+            found = days_on_hand(
+                "" if qty is None else str(qty), *(cells[c] for c in table.inputs)
+            )
+            days = "" if found is None else str(found)
+        if tree.exists(iid):
+            tree.set(iid, f"c{table.days}", days)
+
+    def edited(iid, column, text):
+        """Take the value typed. False if it isn't usable."""
+        hint()
+        table, idx, col = state["table"], int(iid), int(column[1:])
+        if text is None:
+            draw_row(idx)  # undo the preview
+            return True
+        item = table.items[idx]
+        value, message, problem = check(item, col, text)
+        if message:
+            hint(message, problem)
+        if problem:
+            draw_row(idx)
+            return False
+        if value == item.qty:
+            draw_row(idx)
+            return True
+        state["undo"].append([(idx, "qty", item.qty)])
+        item.qty = value
+        table.update_days(item)
+        draw_row(idx)
+        update_totals()
+        return True
+
+    def move_edit(iid, column, step):
+        """After Enter, Down or Up in the editor: edit the same column one row down or up."""
+        shown, idx = state["shown"], int(iid)
+        if idx not in shown:
+            return
+        n = shown.index(idx) + step
+        if not 0 <= n < len(shown):
+            return  # first or last row: just close
+        message = hint_var.get()  # e.g. that the quantity typed was rounded up
+        row = str(shown[n])
+        tree.selection_set(row)
+        tree.focus(row)
+        start_edit(shown[n], int(column[1:]))
+        if message != HINT:
+            hint_var.set(message)
+
+    editor = CellEditor(tree, edited, "center", move_edit, preview)
+
+    def undo():
+        editor.close(False)
+        if not state["undo"]:
+            return
+        table = state["table"]
+        step = state["undo"].pop()
+        undeleted = False
+        for idx, what, old in step:
+            item = table.items[idx]
+            if what == "deleted":  # a deleted row: put it back
+                item.deleted = False
+                undeleted = True
+            else:
+                item.qty = old
+                table.update_days(item)
+        hint()
+        rows = [str(idx) for idx, _, _ in step]
+        if undeleted:
+            refresh(keep_place=True)
+        else:
+            for row in rows:
+                if tree.exists(row):
+                    draw_row(int(row))
+            update_totals()
+        rows = [r for r in rows if tree.exists(r)]
+        if rows:
+            tree.selection_set(rows)
+            tree.focus(rows[0])
+            tree.see(rows[0])
+
+    def select_none():
+        editor.close()
+        tree.selection_set(())
+        update_apply()
+
+    def update_apply(_=None):
+        n = len(tree.selection())
+        apply_btn.configure(text=f"Apply to {n:,} selected" if n else "Apply to all")
+        none_btn.state(["!disabled" if n else "disabled"])
+
+    tree.bind("<<TreeviewSelect>>", update_apply, add="+")
+
+    def apply_days():
+        """Set the Order Quantity of the selected rows, or of all the rows listed if none
+        are, to what brings Days On Hand closest to the number typed."""
+        table = state["table"]
+        if table is None or not editor.close():
+            return
+        text = days_var.get().strip()
+        target = _to_number(text)
+        if target is None or target <= 0:
+            hint(f"'{text}' isn't a number of days above 0, so nothing was changed.", True)
+            return
+        target = round(target, 6)
+        rows = [int(r) for r in tree.selection() if r.isdigit()] or list(state["shown"])
+        step = []
+        for idx in rows:
+            item = table.items[idx]
+            qty = suggest_qty(*(item.cells[c] for c in table.inputs), item.lock, target)
+            if qty is not None and qty != item.qty:
+                step.append((idx, "qty", item.qty))
+                item.qty = qty
+                table.update_days(item)
+                draw_row(idx)
+        if step:
+            state["undo"].append(step)
+        update_totals()
+        hint(f"{ORDER_QTY_HEADER} set for {DAYS_ON_HAND_HEADER} {_format_qty(target)} on "
+             f"{_plural(len(rows), 'row')}: {len(step):,} changed.")
+
+    def on_click(event):
+        table = state["table"]
+        row = tree.identify_row(event.y)
+        if table is None or tree.identify_region(event.x, event.y) != "cell" or not row.isdigit():
+            return None
+        editor.close()
+        if event.state & 0x5:  # Ctrl or Shift: add to the selection, the list's own way
+            return None
+        tree.selection_set(row)
+        tree.focus(row)
+        tree.focus_set()
+        number = int(tree.identify_column(event.x)[1:])
+        col = int(tree["displaycolumns"][number - 1][1:])
+        if col in editable():
+            start_edit(int(row), col)
+        return "break"
+
+    def on_key(_):
+        row = tree.focus()
+        if state["table"] is not None and row.isdigit() and tree.exists(row):
+            start_edit(int(row))
+        return "break"
+
+    def delete_row(_=None):
+        """Del: take the selected rows off the list, so they aren't saved. Undo puts them back."""
+        rows = [r for r in tree.selection() if r.isdigit() and tree.exists(r)]
+        if not rows and tree.focus().isdigit() and tree.exists(tree.focus()):
+            rows = [tree.focus()]
+        if state["table"] is None or not rows:
+            return "break"
+        editor.close(False)
+        shown = state["shown"]
+        n = min(shown.index(int(r)) for r in rows)
+        for row in rows:
+            idx = int(row)
+            state["table"].items[idx].deleted = True
+            shown.remove(idx)
+        state["undo"].append([(int(r), "deleted", None) for r in rows])
+        tree.delete(*rows)
+        redraw_all()
+        if shown:  # select the row that took their place
+            nxt = str(shown[min(n, len(shown) - 1)])
+            tree.selection_set(nxt)
+            tree.focus(nxt)
+            tree.see(nxt)
+        hint()
+        update_totals()
+        return "break"
+
+    tree.bind("<Button-1>", on_click)
+    tree.bind("<Return>", on_key)
+    tree.bind("<F2>", on_key)
+    tree.bind("<Delete>", delete_row)
+    _delete_menu(tree, delete_row)
+    tree.bind("<Control-z>", lambda e: undo())
+
+    # --- reading the file
+    def has_changes():
+        table = state["table"]
+        return table is not None and any(i.changed for i in table.items)
+
+    def load(path):
+        path = os.path.normpath(path)
+        if has_changes() and not messagebox.askyesno(
+            APP_NAME, "Open this file and lose the changes you made?"
+        ):
+            return
+        try:
+            table = parse_export_rows(_read_busy(root, read_rows, path), "exported file")
+        except PermissionError:
+            messagebox.showerror(APP_NAME, "Could not open the file. Is it open in Excel?")
+            return
+        except ExtractError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, f"Could not read the file:\n{_one_line(e)}")
+            return
+        # Sorted by SOH, lowest first, to begin with
+        state.update(table=table, path=path, sort=(table.soh, False), undo=[])
+        in_var.set(path)
+        setup_columns()
+        if table.supplier is None:
+            supplier_box.configure(values=(ALL_SUPPLIERS,), state="disabled")
+        else:
+            names = sorted({i.cells[table.supplier] for i in table.items} - {""}, key=_natural_key)
+            supplier_box.configure(values=(ALL_SUPPLIERS, *names), state="readonly")
+        supplier_var.set(ALL_SUPPLIERS)
+        search_var.set("")  # refreshes the list
+        hint()
+        show_notes()
+
+    def browse_input():
+        path = filedialog.askopenfilename(
+            title="Select the exported file", filetypes=FILE_TYPES,
+            initialdir=remembered_dir("dir_export"),
+        )
+        if path:
+            set_setting("dir_export", os.path.dirname(os.path.abspath(path)))
+            load(path)
+
+    # --- output
+    ttk.Separator(body).grid(row=4, column=0, sticky="ew", pady=12)
+    out_box = ttk.Frame(body)
+    out_box.grid(row=5, column=0, sticky="ew")
+    out_box.columnconfigure(1, weight=1)
+    ttk.Label(out_box, text="Order file:").grid(row=0, column=0, sticky="w")
+    out_entry = ttk.Entry(out_box, textvariable=out_var, width=48)
+    out_entry.grid(row=0, column=1, sticky="ew", padx=6)
+
+    def browse_output():
+        current = out_var.get().strip() or "order.csv"
+        path = filedialog.asksaveasfilename(
+            title="Save the order file as", initialdir=os.path.dirname(current) or None,
+            initialfile=os.path.basename(current), defaultextension=".csv",
+            filetypes=[("CSV", "*.csv")],
+        )
+        if path:
+            out_var.set(os.path.normpath(path))
+
+    ttk.Button(out_box, text="Save as…", command=browse_output).grid(row=0, column=2)
+    ttk.Label(
+        out_box, style="Hint.TLabel",
+        text="PLU, QTY with no header row: the items listed (after the search and supplier "
+             "filter) with an order quantity above 0",
+    ).grid(row=1, column=1, sticky="w", padx=6)
+    out_var.trace_add("write", lambda *_: None if out_entry.focus_get() is out_entry else _show_end(out_entry))
+    out_var.trace_add("write", lambda *_: update_ready())
+
+    def save():
+        if not editor.close() or update_ready():
+            return
+        out = out_var.get().strip()
+        if os.path.splitext(out)[1].lower() != ".csv":
+            out += ".csv"
+            out_var.set(out)
+        if os.path.abspath(out) == os.path.abspath(state["path"]):
+            messagebox.showerror(APP_NAME, "The order file can't be the exported file.")
+            return
+        if os.path.exists(out) and not messagebox.askyesno(
+            APP_NAME, f"{os.path.basename(out)} already exists.\nReplace?"
+        ):
+            return
+        lines = export_order_lines(state["table"], state["shown"])
+        try:
+            write_order(lines, out)
+        except PermissionError:
+            messagebox.showerror(APP_NAME, "Could not write the order file.\nIs it open in Excel?")
+            return
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, f"Unexpected error:\n{e}")
+            return
+        _result_dialog(
+            root, "Order saved", f"{out}\n{_plural(len(lines), 'item')} to order.",
+            [("Open folder", lambda: subprocess.Popen(["explorer", "/select,", out]))],
+        )
+
+    run, set_reason = _footer(frm, "Save order", save)
+
+    def update_ready(*_):
+        table = state["table"]
+        if table is None:
+            reason = "Choose the exported file"
+        elif not export_order_lines(table, state["shown"]):
+            reason = "Give at least one listed item an order quantity"
+        elif not out_var.get().strip():
+            reason = "Choose where to save the order file"
+        else:
+            reason = ""
+        set_reason(reason)
+        return reason
+
+    refresh()
+    hint()
+    return Page(frm, run, go_home, load)
+
+
 def enable_file_drop(root, widget, on_drop):
     """Call on_drop(paths) when files are dropped on widget. False if not available."""
     try:
@@ -4371,7 +5976,13 @@ def run_gui():
     global _scale
     _scale = root.winfo_fpixels("1i") / 96
     root.on_theme, root.dark = [], bool(get_setting("dark", False))
+    root.dark_var = tk.BooleanVar(value=root.dark)
     apply_theme(root, root.dark)
+    # One dark mode switch, in the same place on every page: the top right corner
+    dark_switch = _dark_switch(root)
+    if dark_switch:
+        root.update_idletasks()
+        root.switch_width = dark_switch.winfo_reqwidth()
 
     container = ttk.Frame(root)
     container.pack(fill="both", expand=True)
@@ -4415,6 +6026,7 @@ def run_gui():
     pages["bw"] = build_bw_page(container, root, go_home, open_stock)
     pages["remove"] = build_remove_page(container, root, go_home)
     pages["tickets"] = build_tickets_page(container, root, go_home)
+    pages["export"] = build_export_page(container, root, go_home)
     steps = ("bw", "bw_stock", "bw_review")  # the pages of BW_STEPS
 
     def go_step(i):
@@ -4454,7 +6066,27 @@ def run_gui():
     w, h = min(max(_px(1060), min_w), screen_w), min(max(_px(700), min_h), screen_h - 80)
     root.minsize(min_w, min_h)
     root.geometry(f"{w}x{h}+{(screen_w - w) // 2}+{max((screen_h - h) // 3, 0)}")
+    if dark_switch:
+        # In line with the pages' header row (the Home button), at their padding
+        bar = pages["plu"].frame.grid_slaves(row=0, column=0)[0]
+        dark_switch.place(
+            relx=1, x=-_px(16), y=_px(16) + bar.winfo_reqheight() // 2, anchor="e"
+        )
+        dark_switch.lift()  # above the pages, which were made after it
+    # Start maximised (restoring goes back to the size above). The window is shown see-
+    # through until it is laid out and drawn at its full size, so it appears all at once
+    # rather than piece by piece.
+    try:
+        root.attributes("-alpha", 0.0)
+    except Exception:  # noqa: BLE001 - only how it appears
+        pass
     root.deiconify()
+    root.state("zoomed")
+    root.update()
+    try:
+        root.attributes("-alpha", 1.0)
+    except Exception:  # noqa: BLE001
+        pass
 
     root.mainloop()
 
