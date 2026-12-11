@@ -1406,16 +1406,17 @@ DARK = {
 
 # The theme's image elements that stretch over a big area: (element, its images as
 # (state, sprite) with "" for the default, border (left, top, right, bottom), sticky,
-# direction stretched, layouts that use it). Copied from sv_ttk's theme files.
+# size of the copy (width, height; None keeps the image's), layouts that use it).
+# Copied from sv_ttk's theme files. Only as big as needed: each copy is kept in memory.
 _TEXTBOX = (
     ("", "textbox-rest"), ("focus hover !invalid", "textbox-focus"),
     ("invalid", "textbox-error"), ("disabled", "textbox-dis"),
     ("focus !invalid", "textbox-focus"), ("hover", "textbox-hover"),
 )
 _WIDE_ELEMENTS = (
-    ("Entry.field", _TEXTBOX, (5, 5, 5, 5), "nsew", "both", ("TEntry",)),
+    ("Entry.field", _TEXTBOX, (5, 5, 5, 5), "nsew", (1600, None), ("TEntry",)),
     ("Spinbox.field", _TEXTBOX[:4] + (("focus", "textbox-focus"),) + _TEXTBOX[4:],
-     (5, 5, 5, 5), "nsew", "both", ("TSpinbox",)),
+     (5, 5, 5, 5), "nsew", (1600, None), ("TSpinbox",)),
     ("Combobox.field", (
         ("", "textbox-rest"), ("readonly focus", "button-focus"),
         ("readonly disabled", "button-dis"), ("readonly pressed", "button-pressed"),
@@ -1423,16 +1424,26 @@ _WIDE_ELEMENTS = (
         ("focus hover !invalid", "textbox-focus"), ("invalid", "textbox-error"),
         ("disabled", "textbox-dis"), ("focus", "textbox-focus"),
         ("focus !invalid", "textbox-focus"), ("hover", "textbox-hover"),
-    ), (5, 5, 5, 5), "", "both", ("TCombobox",)),
+    ), (5, 5, 5, 5), "", (1600, None), ("TCombobox",)),
+    ("AccentButton.button", (  # the main button of each page (Next, Save ...)
+        ("", "button-accent-rest"), ("selected disabled", "button-accent-dis"),
+        ("disabled", "button-accent-dis"), ("selected", "button-accent-rest"),
+        ("pressed", "button-accent-pressed"), ("active focus", "button-accent-focus-hover"),
+        ("active", "button-accent-hover"), ("focus", "button-accent-focus"),
+    ), (4, 4, 4, 4), "nsew", (400, None), ("Accent.TButton",)),
     ("Horizontal.Scrollbar.trough", (("", "scrollbar-trough-hor"),), (6, 0, 6, 0), "ew",
-     "x", ("Horizontal.TScrollbar",)),
+     (2000, None), ("Horizontal.TScrollbar",)),
     ("Horizontal.Scrollbar.thumb", (("", "scrollbar-thumb-hor"),), (3, 0, 3, 0), "ew",
-     "x", ("Horizontal.TScrollbar",)),
+     (2000, None), ("Horizontal.TScrollbar",)),
     ("Vertical.Scrollbar.trough", (("", "scrollbar-trough-vert"),), (0, 6, 0, 6), "ns",
-     "y", ("Vertical.TScrollbar",)),
+     (None, 1600), ("Vertical.TScrollbar",)),
     ("Vertical.Scrollbar.thumb", (("", "scrollbar-thumb-vert"),), (0, 3, 0, 3), "ns",
-     "y", ("Vertical.TScrollbar",)),
-    ("Labelframe.border", (("", "card"),), (5, 5, 5, 5), "nsew", "both", ("TLabelframe",)),
+     (None, 1600), ("Vertical.TScrollbar",)),
+    ("Labelframe.border", (("", "card"),), (5, 5, 5, 5), "nsew", (1600, 300),
+     ("TLabelframe",)),
+    # Dividing lines (all of them across the page): one solid colour
+    ("Separator.separator", (("", "sep"),), (0, 0, 0, 0), "nsew", (3000, None),
+     ("TSeparator",)),
 )
 
 
@@ -1450,13 +1461,12 @@ def _wide_elements(root, dark):
     if not hasattr(root, "wide_images"):
         root.wide_images = {}
 
-    def big(sprite, border, direction):
-        key = (theme, sprite, direction)
+    def big(sprite, border, target):
+        key = (theme, sprite, target)
         if key not in root.wide_images:
             src = tk_.eval(f"set ::ttk::theme::{theme}::I({sprite})")
             w, h = int(tk_.call("image", "width", src)), int(tk_.call("image", "height", src))
-            width = 1600 if direction in ("x", "both") else w
-            height = 400 if direction in ("y", "both") else h
+            width, height = max(target[0] or w, w), max(target[1] or h, h)
             left, top, right, bottom = border
             dst = tk_.call("image", "create", "photo", "-width", width, "-height", height)
             xs = [(0, left, 0, left), (left, w - right, left, width - right),
@@ -1471,14 +1481,16 @@ def _wide_elements(root, dark):
             root.wide_images[key] = (dst, w, h)
         return root.wide_images[key]
 
-    for element, images, border, sticky, direction, layouts in _WIDE_ELEMENTS:
+    for element, images, border, sticky, target, layouts in _WIDE_ELEMENTS:
         wide = f"Wide.{element}"
         if wide not in style.element_names():  # each theme has its own elements
             spec, size = [], None
             for state, sprite in images:
-                name, w, h = big(sprite, border, direction)
+                name, w, h = big(sprite, border, target)
                 size = size or (w, h)
                 spec += [name] if not state else [state, name]
+            if element == "Separator.separator":
+                size = (1, 1)  # as the theme's: a line one pixel thick
             left, top, right, bottom = border
             options = ["-border", (left, top, right, bottom), "-width", size[0], "-height", size[1]]
             if sticky:
@@ -1525,12 +1537,17 @@ def _button_style(root, colors):
         "focus": (fill, colors["step"]), "focus_hover": (hover, colors["step"]),
         "off": (off[0], off[3]),
     }
+    # What shows through a button's rounded corners is the window's colour, so blend the
+    # soft edges onto it now: a fully solid image draws much faster than a partly
+    # see-through one, and looks the same
+    window = "#%02x%02x%02x" % tuple(  # as "#rrggbb", whatever form the theme gives
+        v >> 8 for v in root.winfo_rgb(str(style.lookup(".", "background") or colors["field"])))
     for look, (inside, border) in looks.items():
         if look not in root.button_images:
             root.button_images[look] = PhotoImage(master=root)
-        root.button_images[look].configure(data=_png(_stretched(
-            _rounded_pixels(size, radius, line, inside, border), _px(600), _px(120)
-        )))
+        root.button_images[look].configure(data=_png(_stretched(_solid(
+            _rounded_pixels(size, radius, line, inside, border), window
+        ), _px(600), _px(120))))
     images = root.button_images
     if "Filled.Button.button" not in style.element_names():  # each theme has its own
         style.element_create(
@@ -1591,6 +1608,23 @@ def _png(pixels, pad=0):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(
         b"IDAT", zlib.compress(data)
     ) + chunk(b"IEND", b"")
+
+
+@functools.lru_cache(maxsize=None)
+def _solid(pixels, background):
+    """Rows of RGBA bytes laid over background ("#rrggbb"), so every pixel is opaque."""
+    bg = [int(background[i:i + 2], 16) for i in (1, 3, 5)]
+    rows = []
+    for row in pixels:
+        out = bytearray(row)
+        for i in range(0, len(out), 4):
+            a = out[i + 3]
+            if a != 255:
+                for c in range(3):
+                    out[i + c] = (out[i + c] * a + bg[c] * (255 - a)) // 255
+                out[i + 3] = 255
+        rows.append(bytes(out))
+    return tuple(rows)
 
 
 def _stretched(pixels, width, height):
