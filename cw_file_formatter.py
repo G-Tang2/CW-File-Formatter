@@ -65,11 +65,12 @@ Order from export
   in whole Multiple Locks (the file's own quantities are replaced). Only Order Quantity
   can be changed (Days On Hand follows as you type); the list can be sorted by any
   column, searched, filtered by Supplier (if the file has that column), and rows
-  removed with Del. Deleted rows can be shown, greyed out, with the rows loading left out (already on
-  order, or no Days On Hand): changing one's quantity, or Restore on the right-click
-  menu, puts it in the order. A quantity that isn't the exported file's shows the
-  file's beside it ("file 6"). Unit Cost is shown in $ to 2
-  decimal places, with an alert icon above $30. A Multiple Lock of 1 shows as '-'.
+  removed with Del. Deleted rows can be shown, greyed out, with the rows loading left
+  out (already on order, or no Days On Hand; resting the mouse on one says which):
+  changing one's quantity, or Restore on the right-click menu, puts it in the order.
+  A quantity that isn't the exported file's shows the file's beside it ("file 6").
+  Closing the window with changes not saved asks to save them first. Unit Cost is
+  shown in $ to 2 decimal places, with an alert icon above $30. A Multiple Lock of 1 shows as '-'.
   Active Plano Facings HZ 1 to 10 each have their own shade of blue, palest at 1. The
   Days On Hand formula and its colours show when the mouse rests on its heading. A
   typed quantity must be a whole number and is rounded up to a multiple of the
@@ -79,6 +80,16 @@ Order from export
   pass the search and supplier filter, aren't deleted and have an order quantity
   above 0 are written to a two-column CSV (PLU, QTY), no header row, saved next to
   the export as <name>_ORDER.csv.
+  More than one exported file can be open: Browse… picks one or more, Add… (or
+  dropping files on the window) opens more beside those open, keeping the changes.
+  All their rows are listed together, under every column any of them has, with a
+  File column naming each row's file. Under the filters, a button for each file
+  (with its row count) shows only that file's rows in one click (clicked again, all
+  files'); the tick box at its left end (or Ctrl+click) adds or takes away that file, and
+  All files shows them all.
+  Right-clicking a row offers Show only <its file> too. The order file is named
+  after the files it orders from, beside the first: <name 1>+<name 2>_ORDER.csv. A PLU in more than one row (e.g. in two of the files)
+  is written once, with the quantities added up.
 
 Usage:
   - Double-click the exe and pick a task on the home page (files can be dropped
@@ -1172,6 +1183,7 @@ class ExportItem:
     deleted: bool = False  # off the list: by the user, or left out on loading
     # Why loading left it out (it starts deleted): ON_ORDER or NO_DAYS; "" if it didn't
     left_out: str = ""
+    source: int = 0  # which of the open files it is from
 
     ON_ORDER, NO_DAYS = "on order", "no days"
 
@@ -1199,6 +1211,7 @@ class ExportTable:
     supplier: int = None  # the Supplier column, if the file has one
     cost: int = None  # the Unit Cost column, if the file has one
     on_order_out: int = 0  # rows left out because On Order isn't 0
+    names: list = field(default_factory=list)  # per column: its EXPORT_COLUMNS name or FILE_HEADER
 
     @property
     def inputs(self):
@@ -1257,7 +1270,9 @@ def parse_export_rows(rows, source="file"):
             return next((c for c in columns if c[0] == found[name]), None)
         return next((c for c in columns if _header_key(c[1]) == _header_key(name)), None)
 
-    columns = [c for c in map(column, EXPORT_COLUMNS) if c]
+    kept = [(name, column(name)) for name in EXPORT_COLUMNS]
+    kept = [(name, c) for name, c in kept if c]
+    columns = [c for _, c in kept]
     position = {ci: n for n, (ci, _) in enumerate(columns) if ci is not None}
 
     def at(name):
@@ -1275,6 +1290,7 @@ def parse_export_rows(rows, source="file"):
         return keys.index(key) if key in keys else None
 
     table = ExportTable(headers, [], plu, qty, days, soh, on_order, exp, added=added)
+    table.names = [name for name, _ in kept]
     table.lock, table.facings = lock, at(FACINGS_HEADER)
     table.supplier = optional(EXPORT_SUPPLIER_HEADER)
     cost = table.cost = optional(UNIT_COST_HEADER)
@@ -1316,23 +1332,90 @@ def parse_export_rows(rows, source="file"):
     return table
 
 
+FILE_HEADER = "File"  # the column naming each row's file, when more than one is open
+
+
+def merge_export_tables(tables, files):
+    """One ExportTable of the items of tables (each read by parse_export_rows, or merged
+    before), in order, under every column any of them has, in EXPORT_COLUMNS order. A
+    cell under a column its own table hasn't got is blank. With more than one file a
+    File column at the end names the file each item is from: item.source indexes files.
+
+    The items are the tables' own, their cells rearranged, so changes made to them stay.
+    """
+    names = [n for n in EXPORT_COLUMNS if any(n in t.names for t in tables)]
+    if len(files) > 1:
+        names.append(FILE_HEADER)
+    labels = {FILE_HEADER: FILE_HEADER}
+    for t in tables:
+        for name, label in zip(t.names, t.headers):
+            labels.setdefault(name, label)
+    stems = [os.path.splitext(os.path.basename(f))[0] for f in files]
+    items = []
+    for t in tables:
+        where = {name: n for n, name in enumerate(t.names)}
+        for item in t.items:
+            def remap(cells, source=item.source):
+                return [stems[source] if name == FILE_HEADER
+                        else cells[where[name]] if name in where else "" for name in names]
+            item.cells, item.loaded = remap(item.cells), remap(item.loaded)
+            items.append(item)
+
+    def optional(name):
+        return names.index(name) if name in names else None
+
+    table = ExportTable(
+        [labels[n] for n in names], items, *(names.index(n) for n in (
+            TARGET_HEADER, ORDER_QTY_HEADER, DAYS_ON_HAND_HEADER, SOH_HEADER, ON_ORDER_LABEL,
+            EXP_HEADER,
+        )),
+        lock=names.index(MULTIPLE_LOCK_HEADER), facings=names.index(FACINGS_HEADER),
+        supplier=optional(EXPORT_SUPPLIER_HEADER), cost=optional(UNIT_COST_HEADER),
+        removed=sum(t.removed for t in tables),
+        on_order_out=sum(t.on_order_out for t in tables), names=names,
+    )
+    table.added = [n for n in (ORDER_QTY_HEADER, DAYS_ON_HAND_HEADER)
+                   if any(n in t.added for t in tables)]
+    table.numeric = [
+        name != FILE_HEADER and all(t.numeric[t.names.index(name)] for t in tables
+                                    if name in t.names)
+        for name in names
+    ]
+    return table
+
+
 def export_order_lines(table, indexes=None):
     """The (PLU, QTY) rows of the order: items with an order quantity above 0 that weren't
-    deleted; only those at indexes (e.g. the ones the filters show), if given."""
+    deleted; only those at indexes (e.g. the ones the filters show), if given.
+
+    A PLU in more than one row (e.g. in two of the files open; PLUs match ignoring
+    leading zeros) is written once, at its first row, with their quantities added up.
+    """
     items = table.items if indexes is None else [table.items[n] for n in indexes]
-    return [
-        (i.cells[table.plu], _format_qty(i.qty))
-        for i in items if not i.deleted and i.qty and i.qty > 0
-    ]
+    totals = {}  # PLU key -> [PLU as first written, quantity], in order of first row
+    for i in items:
+        if not i.deleted and i.qty and i.qty > 0:
+            line = totals.setdefault(_plu_key(i.cells[table.plu]), [i.cells[table.plu], 0])
+            line[1] += i.qty
+    return [(plu, _format_qty(round(qty, 6))) for plu, qty in totals.values()]
 
 
-def default_export_order_path(path, suppliers=()):
+def default_export_order_path(path, suppliers=(), others=()):
     """'Aisle 5.xlsx' -> 'Aisle 5_ORDER.csv'; with suppliers ['SI', 'WH'] ->
-    'Aisle 5_SI-WH_ORDER.csv'."""
+    'Aisle 5_SI-WH_ORDER.csv'. With the other files the order is from, others
+    ['Aisle 6.xlsx'] -> 'Aisle 5+Aisle 6_ORDER.csv', beside the first; with so many
+    that the name gets too long, 'Aisle 5+7 more_ORDER.csv'."""
     names = sorted({supplier_key(s) for s in suppliers if s.strip()}, key=_natural_key)
     # Characters Windows doesn't allow in file names
     tag = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", "-".join(names)).strip(" .")
-    return os.path.splitext(path)[0] + (f"_{tag}" if tag else "") + "_ORDER.csv"
+    stem = os.path.splitext(path)[0]
+    if others:
+        first = os.path.basename(stem)
+        joined = "+".join([first, *(os.path.splitext(os.path.basename(p))[0] for p in others)])
+        if len(joined) > 120:  # Windows paths can't be much longer
+            joined = f"{first}+{len(others)} more"
+        stem = os.path.join(os.path.dirname(stem), joined)
+    return stem + (f"_{tag}" if tag else "") + "_ORDER.csv"
 
 
 EXPORT_DAYS_LOW, EXPORT_DAYS_HIGH = 21, 42  # Days On Hand in this range is coloured as fine
@@ -1481,6 +1564,8 @@ LIGHT = {
     "days_high": ("#f8c4cb", "#8f1530"),
     # A Unit Cost above HIGH_UNIT_COST: (background, text, alert icon's circle)
     "cost_high": ("#fde4e1", "#8c1d18", "#d93025"),
+    # A filter chip that is on: (fill, hovered, text); its tick box is white
+    "chip_on": ("#005fb8", "#0b4c92", "#ffffff"),
 }
 DARK = {
     "field": "#202020", "text": "#fafafa", "hint": "#a8adb3", "ok": "#6ccb5f", "warn": "#ff99a4",
@@ -1497,6 +1582,7 @@ DARK = {
     "days_low": ("#5c4b12", "#ffe27a"), "days_ok": ("#1f5233", "#a5e8bb"),
     "days_high": ("#64232f", "#ffb3c0"),
     "cost_high": ("#4a2220", "#ffb4ab", "#f2675a"),
+    "chip_on": ("#1f62c4", "#2a72dc", "#ffffff"),
 }
 
 
@@ -1659,6 +1745,53 @@ def _button_style(root, colors):
             ("Button.label", {"expand": "1", "sticky": "nswe"})]})]})])
     style.configure("TButton", foreground=text)
     style.map("TButton", foreground=[("disabled", off[4])])
+
+
+def _chip_style(root, colors):
+    """Filter chips: Chip.TButton (off: outlined on the field colour) and ChipOn.TButton
+    (on: filled dark blue, white text), rounded nearly to a pill. root.chip_check is the
+    ticked box for an on chip: white, with a blue tick. The images are redrawn on each
+    theme change, like the buttons'."""
+    from tkinter import PhotoImage, ttk
+
+    style = ttk.Style(root)
+    if not hasattr(root, "chip_images"):
+        root.chip_images = {}
+    radius, line = _px(13), max(1, _px(1))
+    size = 2 * radius + 4
+    on, on_hover, on_text = colors["chip_on"]
+    looks = {
+        "off": (colors["field"], colors["box"]), "off_hover": (colors["button"][0], colors["box"]),
+        "on": (on, on), "on_hover": (on_hover, on_hover),
+    }
+    window = "#%02x%02x%02x" % tuple(  # what shows through the rounded corners
+        v >> 8 for v in root.winfo_rgb(str(style.lookup(".", "background") or colors["field"])))
+    for look, (inside, border) in looks.items():
+        if look not in root.chip_images:
+            root.chip_images[look] = PhotoImage(master=root)
+        root.chip_images[look].configure(data=_png(_stretched(_solid(
+            _rounded_pixels(size, radius, line, inside, border), window
+        ), _px(600), _px(60))))
+    images = root.chip_images
+    if not hasattr(root, "chip_check"):
+        root.chip_check = PhotoImage(master=root)
+    root.chip_check.configure(data=_check_png(
+        CHECKED, _px(17), {**colors, "step": on_text, "mark": on}))
+    for name, look, text in (("Chip", "off", colors["text"]), ("ChipOn", "on", on_text)):
+        element = f"{name}.Button.button"
+        if element not in style.element_names():  # each theme has its own
+            style.element_create(
+                element, "image", images[look], ("pressed", images[f"{look}_hover"]),
+                ("active", images[f"{look}_hover"]),
+                # The corners stretch no further than border; padding is the style's
+                border=radius + 1, padding=0, sticky="nsew", width=size, height=size,
+            )
+        style.layout(f"{name}.TButton", [(element, {"sticky": "nswe", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [
+                ("Button.label", {"expand": "1", "sticky": "nswe"})]})]})])
+        style.configure(f"{name}.TButton", foreground=text, width=0,
+                        padding=(_px(10), _px(4), _px(14), _px(4)))
+        style.map(f"{name}.TButton", foreground=[("active", text)])
 
 
 def _group_colors(tree, colors):
@@ -1918,6 +2051,7 @@ def apply_theme(root, dark=False):
         )
         style.map("Heading", background=[("pressed", pressed), ("active", hovered)])
         _button_style(root, colors)
+        _chip_style(root, colors)
         try:
             _wide_elements(root, dark)
         except Exception:  # noqa: BLE001 - a different sv_ttk: keep its own (slower) look
@@ -1982,6 +2116,10 @@ class Page:
     back: object = None  # Esc key
     drop: object = None  # called with the path of a file dropped on the window
     start: object = None  # fills the page before it is shown
+    drop_many: bool = False  # drop is called with the list of the files dropped, any number
+    # Called when the window is being closed: False keeps it open (e.g. the user chose
+    # to stay and save their work)
+    closing: object = None
 
 
 def _plural(n, word):
@@ -2235,6 +2373,9 @@ class CanvasList:
     a column id with can_step(iid, direction) and on_step(iid, direction) for − and +
     buttons at the two ends of its cells (direction -1 or 1). note_of(iid, column), if
     set, gives a short note drawn small and grey after a cell's value, or None.
+    row_button, if set, is a dict for a button at the left of one column's cells, before
+    the value, in the rows it is wanted in: column (its id), text, shown(iid) (whether
+    the row has one) and press(iid).
     """
 
     WHEEL_ROWS = 3  # rows scrolled by a notch of the mouse wheel
@@ -2271,7 +2412,7 @@ class CanvasList:
         self.glide_at, self.glide_top = 0.0, 0.0  # when the last frame was; where, exactly
         self.scroll_commands = {"y": None, "x": None}
         self.last_view = {}
-        self.badge_of = self.note_of = None
+        self.badge_of = self.note_of = self.row_button = None
         self.note_font = None  # made when first needed
         self.stepper, self.can_step, self.on_step = None, None, None
         self.hover = None  # (iid, direction) of the button under the mouse
@@ -2539,6 +2680,15 @@ class CanvasList:
         """The width the − and + buttons take from their column."""
         return 2 * self.row_height() + _px(self.INSET)
 
+    def row_button_width(self):
+        if self.row_button is None:
+            return 0
+        return self._measure(self.row_button["text"]) + 2 * _px(8)
+
+    def row_button_room(self):
+        """The width the row button takes from its column, the gap after it included."""
+        return self.row_button_width() + _px(self.INSET) + _px(6)
+
     def icon_room(self):
         """The width an alert icon takes beside a value."""
         return self.row_height()
@@ -2681,6 +2831,18 @@ class CanvasList:
                                       "−" if direction < 0 else "+", "-fill", mark,
                                       "-font", ("Segoe UI", 11, "bold")))
                     left, room = x + rh, w - 2 * rh
+                button = self.row_button
+                if button and column == button["column"] and button["shown"](iid):
+                    bw, bx = self.row_button_width(), x + inset
+                    fill, hovered, _, _, mark = colors["button"]
+                    if self.hover == (iid, "row"):
+                        fill = hovered
+                    items.append(("rectangle", bx, y + inset, bx + bw, y + rh - inset,
+                                  "-fill", fill, "-width", 0))
+                    items.append(("text", bx + bw / 2, mid, "-text", button["text"],
+                                  "-fill", mark, "-font", "TkDefaultFont"))
+                    left = bx + bw + _px(6)  # the value after it
+                    room = x + w - pad - left
                 icon = None
                 if badge and len(badge) > 2 and text:
                     icon = self._icon(round(rh * 0.6), badge[2], badge[0])
@@ -2773,10 +2935,18 @@ class CanvasList:
 
     # --- the mouse and keys
     def _button_at(self, x, y):
-        """(iid, direction) of the − or + button at x, y on the canvas, or None."""
+        """The button at x, y on the canvas: (iid, -1 or 1) for − or +, (iid, "row") for
+        the row button; None if there is none."""
+        iid = self.identify_row(y + self.canvas.winfo_y())
+        button = self.row_button
+        if iid and button and button["shown"](iid):
+            place = self._column_places().get(button["column"])
+            if place is not None:
+                bx = place[0] - self.left + _px(self.INSET)
+                if bx <= x <= bx + self.row_button_width():
+                    return iid, "row"
         if self.stepper is None:
             return None
-        iid = self.identify_row(y + self.canvas.winfo_y())
         place = self._column_places().get(self.stepper)
         if not iid or place is None:
             return None
@@ -2792,22 +2962,27 @@ class CanvasList:
             return iid, 1
         return None
 
+    def _enabled(self, button):
+        return button[1] == "row" or self.can_step(*button)
+
     def _set_hover(self, button):
         if button != self.hover:
             self.hover = button
-            self.canvas.configure(cursor="hand2" if button and self.can_step(*button) else "")
+            self.canvas.configure(cursor="hand2" if button and self._enabled(button) else "")
             self.redraw()
 
     def _motion(self, event):
         self._set_hover(self._button_at(event.x, event.y))
 
     def _press(self, event):
-        """Click: press a − or + button, or select the row the list's way (Ctrl adds or
-        takes away a row, Shift selects from the last row clicked)."""
+        """Click: press a button (− or +, the row button), or select the row the list's way
+        (Ctrl adds or takes away a row, Shift selects from the last row clicked)."""
         self.canvas.focus_set()
         button = self._button_at(event.x, event.y)
         if button:
-            if self.can_step(*button):
+            if button[1] == "row":
+                self.row_button["press"](button[0])
+            elif self.can_step(*button):
                 self.on_step(*button)
             return "break"
         iid = self.identify_row(event.y + self.canvas.winfo_y())
@@ -5916,9 +6091,14 @@ def build_export_page(parent, root, go_home):
     DAYS_FORMULA = (f"{DAYS_ON_HAND_HEADER} = ({ORDER_QTY_HEADER} + {SOH_HEADER} + "
                     f"{ON_ORDER_LABEL}) ÷ ({EXP_HEADER} ÷ {DAYS_PER_EXP}), rounded up\n"
                     f"Yellow: under {EXPORT_DAYS_LOW} days  ·  Green: {EXPORT_DAYS_LOW} to "
-                    f"{EXPORT_DAYS_HIGH}  ·  Red: over {EXPORT_DAYS_HIGH}")
+                    f"{EXPORT_DAYS_HIGH}  ·  Red: over {EXPORT_DAYS_HIGH}\n"
+                    f"{ORDER_QTY_HEADER} starts at what brings it closest to {TARGET_DAYS} "
+                    f"days, in whole {MULTIPLE_LOCK_HEADER}s (at least one)")
     state = {
-        "table": None, "path": "", "auto_out": "",
+        "table": None, "auto_out": "",
+        "paths": [],  # the files open, in the order opened: item.source indexes them
+        "added": [],  # per file: the columns it didn't have, which were added
+        "file_on": [],  # per file: a BooleanVar, whether the Files filter shows its rows
         # Indexes of the items listed, in display order: those that pass the search and
         # the supplier filter, and the deleted ones too if they are shown
         "shown": [],
@@ -5928,20 +6108,24 @@ def build_export_page(parent, root, go_home):
         "undo": [],
         "natural": [],  # per column: (width wanted for the values, for the heading)
         "pos": {},  # item index -> place in the list, for the stripes
+        "saved": None,  # order_state() when the file was loaded or the order last saved
     }
 
     # --- input
     in_row = ttk.Frame(body)
     in_row.grid(row=0, column=0, sticky="ew")
     in_row.columnconfigure(1, weight=1)
-    ttk.Label(in_row, text="Exported file:").grid(row=0, column=0, sticky="w")
+    ttk.Label(in_row, text="Exported files:").grid(row=0, column=0, sticky="w")
     in_entry = _path_entry(in_row, in_var)
     in_entry.grid(row=0, column=1, sticky="ew", padx=6)
     ttk.Button(in_row, text="Browse…", command=lambda: browse_input()).grid(row=0, column=2)
+    add_btn = ttk.Button(in_row, text="Add…", command=lambda: browse_input(add=True))
+    add_btn.grid(row=0, column=3, padx=(6, 0))
     ttk.Label(
         in_row, style="Hint.TLabel",
-        text=f"Needs {', '.join(EXPORT_HEADERS[:-1])} and {EXPORT_HEADERS[-1]} columns.",
-    ).grid(row=1, column=1, sticky="w", padx=6)
+        text=f"Needs {', '.join(EXPORT_HEADERS[:-1])} and {EXPORT_HEADERS[-1]} columns. "
+             f"Browse… opens one or more files; Add… opens more beside those open.",
+    ).grid(row=1, column=1, columnspan=3, sticky="w", padx=6)
     in_var.trace_add("write", lambda *_: _show_end(in_entry))
 
     tools = ttk.Frame(body)
@@ -5972,7 +6156,127 @@ def build_export_page(parent, root, go_home):
     ttk.Checkbutton(find_box, text="Show deleted items", variable=show_deleted).grid(
         row=1, column=0, columnspan=5, sticky="w", pady=(_px(6), 0)
     )
-    show_deleted.trace_add("write", lambda *_: refresh(keep_place=True))
+    show_deleted.trace_add("write", lambda *_: (fit_plu(), refresh(keep_place=True)))
+    # Files: a chip for each open file, always in view under the filters. A click on
+    # the name shows only that file's rows (again, all files'); a click on its tick box
+    # (or Ctrl+click) adds or takes away the file, so a few can be picked by mouse
+    files_bar = ttk.Frame(tools)
+    files_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(_px(10), 0))
+    files_parts = {"label": ttk.Label(files_bar, text="Files:"), "all": None, "chips": [],
+                   "hint": ttk.Label(files_bar, style="Hint.TLabel",
+                                     text="Click a file to see only it  ·  "
+                                          "click its box to add it or take it away")}
+
+    def file_on():
+        return [v.get() for v in state["file_on"]]
+
+    def chip_label(n):
+        """A file's chip: its name without .xlsx, and how many rows it has."""
+        name = os.path.splitext(os.path.basename(state["paths"][n]))[0]
+        if len(name) > 32:
+            name = name[:31] + "…"
+        rows = sum(1 for i in state["table"].items if i.source == n and not i.left_out)
+        return f" {name}   {rows:,}"
+
+    def chip_click(chip, n, event):
+        """On the tick box, or with Ctrl: add or take away the file. Otherwise the
+        chip's own command: only this file."""
+        if event.state & 0x4 or event.x < _px(10) + root.checks[CHECKED].width() + _px(6):
+            toggle_file(n)
+            return "break"
+        return None
+
+    def update_files():
+        """Make the chips again for the files open; none for just one file."""
+        for chip in files_parts["chips"]:
+            chip.destroy()
+        if files_parts["all"]:
+            files_parts["all"].destroy()
+        files_parts["chips"], files_parts["all"] = [], None
+        if len(state["paths"]) <= 1:
+            files_bar.grid_remove()
+            return
+        all_rows = sum(1 for i in state["table"].items if not i.left_out)
+        files_parts["all"] = ttk.Button(files_bar, command=lambda: show_all_files(),
+                                        text=f"All files   {all_rows:,}", takefocus=0)
+        for n in range(len(state["paths"])):
+            chip = ttk.Button(files_bar, text=chip_label(n), compound="left", takefocus=0,
+                              command=lambda n=n: pick_file(n))
+            chip.bind("<Button-1>", lambda e, c=chip, n=n: chip_click(c, n, e))
+            files_parts["chips"].append(chip)
+        files_bar.grid()
+        style_files()
+        flow_files()
+
+    def style_files():
+        """The files shown are tinted and ticked; All files is when all of them are."""
+        on = file_on()
+        if files_parts["all"] is None:
+            return
+        files_parts["all"].configure(style="ChipOn.TButton" if all(on) else "Chip.TButton")
+        for chip, shown in zip(files_parts["chips"], on):
+            chip.configure(style="ChipOn.TButton" if shown else "Chip.TButton",
+                           image=getattr(root, "chip_check", root.checks[CHECKED]) if shown
+                           else root.checks[UNCHECKED])
+
+    def flow_files(_=None):
+        """Lay the bar's parts out left to right, onto more lines when they don't fit."""
+        parts = [files_parts["label"], files_parts["all"], *files_parts["chips"],
+                 files_parts["hint"]]
+        if parts[1] is None:
+            return
+        width, gap = max(files_bar.winfo_width(), _px(200)), _px(8)
+        lines, x = [[]], 0  # [(part, x)] for each line
+        for part in parts:
+            w = part.winfo_reqwidth()
+            if x and x + w > width:
+                lines.append([])
+                x = 0
+            lines[-1].append((part, x))
+            x += w + gap + (_px(8) if part is parts[1] else 0)  # All files a little apart
+        y = 0
+        for line in lines:  # each part centred on its line
+            height = max(part.winfo_reqheight() for part, _ in line)
+            for part, x in line:
+                part.place(x=x, y=y + (height - part.winfo_reqheight()) // 2)
+            y += height + gap
+        files_bar.configure(height=y - gap)
+
+    files_bar.bind("<Configure>", flow_files, add="+")
+
+    def files_changed():
+        style_files()
+        refresh()
+
+    def show_all_files():
+        for var in state["file_on"]:
+            var.set(True)
+        files_changed()
+
+    def show_only_file(n):
+        """Show the rows of one file, the n-th open, and no other's."""
+        for i, var in enumerate(state["file_on"]):
+            var.set(i == n)
+        files_changed()
+
+    def pick_file(n):
+        """Click a file: only its rows; clicked again when it is the only one, all files."""
+        on = file_on()
+        if on[n] and sum(on) == 1:
+            show_all_files()
+        else:
+            show_only_file(n)
+
+    def toggle_file(n):
+        """A file's tick box (or Ctrl+click on it): add it to the files shown or take it
+        away. The last file shown can't be taken away."""
+        on = file_on()
+        if on[n] and sum(on) == 1:
+            return
+        state["file_on"][n].set(not on[n])
+        files_changed()
+
+    update_files()
 
     # Set the order quantities for a Days On Hand
     days_box = ttk.LabelFrame(
@@ -6006,7 +6310,8 @@ def build_export_page(parent, root, go_home):
     tree.configure(style="Treeview")
     tree.grid(row=0, column=0, sticky="nsew")
     _empty_hint(tree, lambda: "No items match the search and filters." if state["table"]
-                else "Choose an exported order file with Browse…, or drop it onto this window.")
+                else "Choose one or more exported order files with Browse…, or drop them "
+                     "onto this window.")
 
     def cell_color(iid, column):
         """Days On Hand: yellow below the range, green in it, red above. Active Plano
@@ -6030,10 +6335,8 @@ def build_export_page(parent, root, go_home):
         return direction > 0 or (item.qty or 0) - lock_step(item.lock) > 0
 
     def file_qty(item):
-        """The Order Quantity in the exported file, or None if it had none (no column,
-        or a blank cell)."""
-        if ORDER_QTY_HEADER in state["table"].added:
-            return None
+        """The Order Quantity in the item's exported file, or None if it had none (no
+        column, or a blank cell)."""
         return item.read
 
     def qty_note(iid, column):
@@ -6051,36 +6354,69 @@ def build_export_page(parent, root, go_home):
     tree.on_step = lambda iid, direction: step_qty(iid, direction)
 
     # An open entry moves with its cell as the list scrolls
-    _scrollbar(tree, "vertical", 0, 1, lambda: editor.follow())
-    _scrollbar(tree, "horizontal", 1, 0, lambda: editor.follow())
+    def scrolled():
+        editor.follow()
+        hide_tip()  # it was about the row that was under the mouse
 
-    # The Days On Hand formula, shown after the mouse rests on its heading for a second
-    tip = {"after": None, "window": None}
+    _scrollbar(tree, "vertical", 0, 1, scrolled)
+    _scrollbar(tree, "horizontal", 1, 0, scrolled)
+
+    # Tips shown after the mouse rests: on the Days On Hand heading, its formula; on a
+    # deleted row, why it is out of the order and how to put it back
+    tip = {"after": None, "window": None, "about": None}
 
     def hide_tip(_=None):
         if tip["after"]:
             tree.after_cancel(tip["after"])
         if tip["window"]:
             tip["window"].destroy()
-        tip.update(after=None, window=None)
+        tip.update(after=None, window=None, about=None)
 
-    def show_tip():
+    def show_tip(text):
         tip["after"] = None
         x, y = tree.frame.winfo_pointerxy()
-        tip["window"] = _tip_window(tree.frame, DAYS_FORMULA, x + _px(12), y + _px(20))
+        tip["window"] = _tip_window(tree.frame, text, x + _px(12), y + _px(20))
 
-    def tip_motion(event):
+    def deleted_why(item):
+        """Why a deleted item is out of the order, and how to put it back."""
         table = state["table"]
-        over = False
-        if table is not None and tree.identify_region(event.x, event.y) in ("heading", "separator"):
+        if item.left_out == ExportItem.ON_ORDER:
+            why = (f"Left out on loading: already on order "
+                   f"({ON_ORDER_LABEL} {item.cells[table.on_order] or 'blank'}).")
+        elif item.left_out == ExportItem.NO_DAYS:
+            soh, exp = item.cells[table.soh], item.cells[table.exp]
+            cause = (f"{SOH_HEADER} is {soh or 'blank'}" if _to_number(soh) is None
+                     else f"{EXP_HEADER} is {exp or 'blank'}")
+            why = f"Left out on loading: {DAYS_ON_HAND_HEADER} can't be worked out ({cause})."
+        else:
+            why = "Deleted."
+        return why + f"\nPress Restore, or change its {ORDER_QTY_HEADER}, to order it."
+
+    def tip_about(event):
+        """(what the tip under the mouse is about, its text, delay in ms), or None."""
+        table = state["table"]
+        if table is None:
+            return None
+        region = tree.identify_region(event.x, event.y)
+        if region in ("heading", "separator"):
             number = tree.identify_column(event.x)[1:]
             columns = tree["displaycolumns"]
-            if number.isdigit() and 0 < int(number) <= len(columns):
-                over = columns[int(number) - 1] == f"c{table.days}"
-        if not over:
+            if (number.isdigit() and 0 < int(number) <= len(columns)
+                    and columns[int(number) - 1] == f"c{table.days}"):
+                return "days", DAYS_FORMULA, 1000
+        elif region == "cell":
+            row = tree.identify_row(event.y)
+            if row.isdigit() and table.items[int(row)].deleted:
+                return row, deleted_why(table.items[int(row)]), 600
+        return None
+
+    def tip_motion(event):
+        about = tip_about(event)
+        if about is None or about[0] != tip["about"]:
             hide_tip()
-        elif not tip["after"] and not tip["window"]:
-            tip["after"] = tree.after(1000, show_tip)
+            if about is not None:
+                tip["about"] = about[0]
+                tip["after"] = tree.after(about[2], lambda: show_tip(about[1]))
 
     tree.bind("<Motion>", tip_motion, add="+")
     tree.bind("<Leave>", hide_tip, add="+")
@@ -6120,7 +6456,7 @@ def build_export_page(parent, root, go_home):
         if not text:
             table = state["table"]
             if table is None and root.can_drop:
-                text = "You can also drop a file onto this window."
+                text = "You can also drop files onto this window."
         hint_var.set(text)
         hint_lbl.configure(style="Warn.TLabel" if warn else "Hint.TLabel")
         if text:  # no empty line when there is nothing to say
@@ -6129,25 +6465,27 @@ def build_export_page(parent, root, go_home):
             hint_lbl.grid_remove()
 
     def show_notes():
-        """What loading the file changed: rows left out, quantities rounded, columns added."""
+        """What loading the file did: rows left out, columns added. On one line: the
+        details are in the tips (a left-out row's, the Days On Hand heading's)."""
         table, notes = state["table"], []
         if table is not None:
-            if table.on_order_out:
-                notes.append(f"{_plural(table.on_order_out, 'row')} left out because they are "
-                             f"already on order ({ON_ORDER_LABEL} isn't 0)")
-            if table.removed:
-                notes.append(f"{_plural(table.removed, 'row')} left out because "
-                             f"{DAYS_ON_HAND_HEADER} can't be worked out ({SOH_HEADER} is ? "
-                             f"or {EXP_HEADER} is 0)")
-            notes.append(f"{ORDER_QTY_HEADER} set to bring {DAYS_ON_HAND_HEADER} as close to "
-                         f"{TARGET_DAYS} as it can (whole {MULTIPLE_LOCK_HEADER}s, at least one)")
-            if table.added:
-                notes.append(f"no {' or '.join(table.added)} column in the file, so "
-                             f"{'it was' if len(table.added) == 1 else 'they were'} added")
-        if table is not None and (table.on_order_out or table.removed):
-            notes.append("Tick Show deleted items to see the rows left out")
-        text = ".  ".join(notes)
-        notes_var.set(text[:1].upper() + text[1:] + ("." if text else ""))
+            causes = [f"{n:,} {why}" for n, why in (
+                (table.on_order_out, "on order"),
+                (table.removed, f"without {DAYS_ON_HAND_HEADER}"),
+            ) if n]
+            if causes:
+                notes.append(f"{_plural(table.on_order_out + table.removed, 'row')} left out "
+                             f"({', '.join(causes)})  ·  Tick Show deleted items to see them")
+            missing = {}  # columns added -> the files that hadn't got them
+            for path, added in zip(state["paths"], state["added"]):
+                if added:
+                    missing.setdefault(tuple(added), []).append(os.path.basename(path))
+            for added, names in missing.items():
+                where = "the file" if len(state["paths"]) == 1 else ", ".join(names)
+                notes.append(f"No {' or '.join(added)} column in {where}, so "
+                             f"{'it was' if len(added) == 1 else 'they were'} added")
+        notes_var.set("  ·  ".join(notes))
+        (notes_lbl.grid if notes else notes_lbl.grid_remove)()
 
     # --- display
     def row_values(item):
@@ -6204,6 +6542,11 @@ def build_export_page(parent, root, go_home):
 
         table = state["table"]
         tree.stepper = f"c{table.qty}"
+        # Deleted rows (listed when shown) have a Restore button before their PLU
+        tree.row_button = {
+            "column": f"c{table.plu}", "text": "↺ Restore", "press": restore_one,
+            "shown": lambda iid: state["table"].items[int(iid)].deleted,
+        }
         names = font.names()
         cell_font = font.nametofont("TkDefaultFont")
         head_font = font.nametofont("TkHeadingFont" if "TkHeadingFont" in names else "TkDefaultFont")
@@ -6233,6 +6576,18 @@ def build_export_page(parent, root, go_home):
             )
             tree.heading(ids[i], command=lambda c=i: sort_by(c))
         state["natural"] = natural
+        state["plu_natural"] = natural[table.plu]
+        fit_plu()
+
+    def fit_plu():
+        """Room in the PLU column for the Restore buttons while deleted rows are shown."""
+        table = state["table"]
+        if table is None or not state["natural"]:
+            return
+        content, heading = state["plu_natural"]
+        if show_deleted.get():
+            content += tree.row_button_room()
+        state["natural"][table.plu] = (content, heading)
         fit_columns()
 
     def fit_columns(_=None):
@@ -6338,8 +6693,10 @@ def build_export_page(parent, root, go_home):
         return (show_deleted.get() or not item.deleted) and matches(item)
 
     def matches(item):
-        """Whether an item passes the search and the supplier filter."""
+        """Whether an item passes the search, the supplier filter and the Files filter."""
         table = state["table"]
+        if not state["file_on"][item.source].get():
+            return False
         supplier = supplier_var.get()
         if (table.supplier is not None and supplier != ALL_SUPPLIERS
                 and item.cells[table.supplier] != supplier):
@@ -6421,17 +6778,21 @@ def build_export_page(parent, root, go_home):
         update_ready()
 
     def suggest_out(ordered):
-        """Name the order file after the exported file and the suppliers ordered from:
-        the one picked in the filter, else those of the items with a quantity.
-        A name the user chose is kept."""
-        table = state["table"]
+        """Name the order file after the exported files ordered from (those of the items
+        with a quantity, else those the Files filter shows) and the suppliers: the one
+        picked in the filter, else those of the items with a quantity. It goes beside
+        the first of the files. A name the user chose is kept."""
+        table, paths = state["table"], state["paths"]
+        used = sorted({i.source for i in ordered}) or [
+            n for n, var in enumerate(state["file_on"]) if var.get()] or [0]
         if supplier_var.get() != ALL_SUPPLIERS:
             suppliers = [supplier_var.get()]
         elif table.supplier is not None:
             suppliers = list({i.cells[table.supplier] for i in ordered if not i.deleted})
         else:
             suppliers = []
-        suggested = os.path.normpath(default_export_order_path(state["path"], suppliers))
+        suggested = os.path.normpath(default_export_order_path(
+            paths[used[0]], suppliers, [paths[n] for n in used[1:]]))
         if not out_var.get().strip() or out_var.get().strip() == state["auto_out"]:
             state["auto_out"] = suggested
             out_var.set(suggested)
@@ -6720,6 +7081,21 @@ def build_export_page(parent, root, go_home):
     def selected_rows():
         return [int(r) for r in tree.selection() if r.isdigit() and tree.exists(r)]
 
+    def restore_one(iid):
+        """A row's Restore button: put it back in the order."""
+        table = state["table"]
+        idx = int(iid)
+        if table is None or not table.items[idx].deleted or not editor.close():
+            return
+        hide_tip()
+        table.items[idx].deleted = False
+        state["undo"].append([(idx, "undeleted", None)])
+        draw_row(idx)
+        tree.selection_set(iid)
+        tree.focus(iid)
+        hint()
+        update_totals()
+
     def restore_rows():
         """Put the selected deleted rows back in the order."""
         table = state["table"]
@@ -6754,6 +7130,13 @@ def build_export_page(parent, root, go_home):
             menu.add_command(label=f"Delete {rows(kept)}", command=delete_row)
         if deleted:
             menu.add_command(label=f"Restore {rows(deleted)}", command=restore_rows)
+        source = state["table"].items[int(iid)].source
+        if len(state["paths"]) > 1:  # this row's file alone, through the Files filter
+            menu.add_separator()
+            menu.add_command(
+                label=f"Show only {os.path.basename(state['paths'][source])}",
+                command=lambda: show_only_file(source),
+            )
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -6763,50 +7146,117 @@ def build_export_page(parent, root, go_home):
     tree.bind("<Button-3>", row_menu, add="+")
     tree.bind("<Control-z>", lambda e: undo())
 
-    # --- reading the file
-    def has_changes():
-        table = state["table"]
-        return table is not None and any(i.changed for i in table.items)
+    # --- changes not saved
+    def order_state():
+        """What the order is: each item's quantity and whether it is deleted."""
+        return tuple((i.qty, i.deleted) for i in state["table"].items)
 
-    def load(path):
-        path = os.path.normpath(path)
-        if has_changes() and not messagebox.askyesno(
-            APP_NAME, "Open this file and lose the changes you made?"
+    def unsaved():
+        """Whether the order was changed since it was loaded or last saved."""
+        return state["table"] is not None and order_state() != state["saved"]
+
+    def closing():
+        """The window is being closed: offer to save changes first. False stays open."""
+        editor.close()
+        if not unsaved():
+            return True
+        answer = messagebox.askyesnocancel(
+            APP_NAME, "The order on the Order from export page has changes that haven't "
+                      "been saved.\nSave it before closing?",
+        )
+        if answer is None:  # Cancel: stay
+            return False
+        return save(quiet=True) if answer else True
+
+    # --- reading the files
+    def same_file(a, b):
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+    def load(paths, add=False):
+        """Open exported files: in place of those open, or with add, beside them (the
+        changes made so far are kept). A file that can't be read is told of and the
+        others are still opened."""
+        paths = [os.path.normpath(p) for p in ([paths] if isinstance(paths, str) else paths)]
+        add = add and state["table"] is not None
+        already = state["paths"] if add else []
+        new = []
+        for path in paths:  # each file once
+            if not any(same_file(path, p) for p in [*already, *new]):
+                new.append(path)
+        if not new:
+            hint(f"{_plural(len(paths), 'file')} dropped or chosen {'is' if len(paths) == 1 else 'are'} "
+                 f"already open.")
+            return
+        if not add and unsaved() and not messagebox.askyesno(
+            APP_NAME, f"Open {'this file' if len(new) == 1 else 'these files'} and lose the "
+                      f"changes you haven't saved?"
         ):
             return
-        try:
-            table = parse_export_rows(_read_busy(root, read_rows, path), "exported file")
-        except PermissionError:
-            messagebox.showerror(APP_NAME, "Could not open the file. Is it open in Excel?")
+        editor.close(False)
+        read, errors = [], []
+        for path in new:
+            name = "" if len(new) == 1 else f"{os.path.basename(path)}:\n"
+            try:
+                read.append((path, parse_export_rows(
+                    _read_busy(root, read_rows, path), "exported file")))
+            except PermissionError:
+                errors.append(f"{name}Could not open the file. Is it open in Excel?")
+            except ExtractError as e:
+                errors.append(f"{name}{e}")
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{name}Could not read the file:\n{_one_line(e)}")
+        if errors:
+            messagebox.showerror(APP_NAME, "\n\n".join(errors))
+        if not read:
             return
-        except ExtractError as e:
-            messagebox.showerror(APP_NAME, str(e))
-            return
-        except Exception as e:  # noqa: BLE001
-            messagebox.showerror(APP_NAME, f"Could not read the file:\n{_one_line(e)}")
-            return
-        # Sorted by SOH, lowest first, to begin with
-        state.update(table=table, path=path, sort=(table.soh, False), undo=[])
-        in_var.set(path)
+        old = state["table"] if add else None
+        files = [*already, *(path for path, _ in read)]
+        for n, (_, t) in enumerate(read):
+            for item in t.items:
+                item.source = len(already) + n
+        sort_name = None
+        if old is not None and state["sort"][0] is not None:
+            sort_name = old.names[state["sort"][0]]
+        saved = state["saved"] if old is not None else ()
+        table = merge_export_tables([*([old] if old else []), *(t for _, t in read)], files)
+        state.update(table=table, paths=files)
+        state["added"] = [*(state["added"] if old else []), *(t.added for _, t in read)]
+        state["file_on"] = [*(state["file_on"] if old else []),
+                            *(tk.BooleanVar(value=True) for _ in read)]
+        # What is saved so far: the files open before as they were; the new ones as read
+        state["saved"] = saved + tuple((i.qty, i.deleted) for _, t in read for i in t.items)
+        if old is None:
+            # Sorted by SOH, lowest first, to begin with
+            state.update(sort=(table.soh, False), undo=[])
+        else:  # the same column, wherever it is now (the item indexes stay, for Undo)
+            state["sort"] = (table.names.index(sort_name) if sort_name else None,
+                             state["sort"][1])
+        in_var.set(files[0] if len(files) == 1 else "; ".join(map(os.path.basename, files)))
         setup_columns()
+        update_files()
+        names = []
         if table.supplier is None:
             supplier_box.configure(values=(ALL_SUPPLIERS,), state="disabled")
         else:
             names = sorted({i.cells[table.supplier] for i in table.items} - {""}, key=_natural_key)
             supplier_box.configure(values=(ALL_SUPPLIERS, *names), state="readonly")
-        supplier_var.set(ALL_SUPPLIERS)
-        search_var.set("")  # refreshes the list
-        hint()
+        if old is None or supplier_var.get() not in (ALL_SUPPLIERS, *names):
+            supplier_var.set(ALL_SUPPLIERS)
+        if old is None:
+            search_var.set("")  # refreshes the list
+        else:
+            refresh(keep_place=True)
+        hint(f"Added {', '.join(os.path.basename(p) for p, _ in read)}." if old else "")
         show_notes()
 
-    def browse_input():
-        path = filedialog.askopenfilename(
-            title="Select the exported file", filetypes=FILE_TYPES,
-            initialdir=remembered_dir("dir_export"),
+    def browse_input(add=False):
+        paths = filedialog.askopenfilenames(
+            title="Select the exported files to add" if add else "Select the exported files",
+            filetypes=FILE_TYPES, initialdir=remembered_dir("dir_export"),
         )
-        if path:
-            set_setting("dir_export", os.path.dirname(os.path.abspath(path)))
-            load(path)
+        if paths:
+            set_setting("dir_export", os.path.dirname(os.path.abspath(paths[0])))
+            load(list(paths), add)
 
     # --- output
     ttk.Separator(body).grid(row=4, column=0, sticky="ew", pady=12)
@@ -6831,33 +7281,46 @@ def build_export_page(parent, root, go_home):
     out_var.trace_add("write", lambda *_: None if out_entry.focus_get() is out_entry else _show_end(out_entry))
     out_var.trace_add("write", lambda *_: update_ready())
 
-    def save():
+    def save(quiet=False):
+        """Write the order file. True if it was written. quiet: no dialog after (the
+        window is closing)."""
         if not editor.close() or update_ready():
-            return
+            if quiet and update_ready():  # nothing to save, or nowhere: say why
+                messagebox.showerror(APP_NAME, f"The order can't be saved: {update_ready()}.")
+            return False
         out = out_var.get().strip()
         if os.path.splitext(out)[1].lower() != ".csv":
             out += ".csv"
             out_var.set(out)
-        if os.path.abspath(out) == os.path.abspath(state["path"]):
-            messagebox.showerror(APP_NAME, "The order file can't be the exported file.")
-            return
+        if any(same_file(out, p) for p in state["paths"]):
+            messagebox.showerror(APP_NAME, "The order file can't be one of the exported files.")
+            return False
         if os.path.exists(out) and not messagebox.askyesno(
             APP_NAME, f"{os.path.basename(out)} already exists.\nReplace?"
         ):
-            return
+            return False
         lines = export_order_lines(state["table"], order_rows())
         try:
             write_order(lines, out)
         except PermissionError:
             messagebox.showerror(APP_NAME, "Could not write the order file.\nIs it open in Excel?")
-            return
+            return False
         except Exception as e:  # noqa: BLE001
             messagebox.showerror(APP_NAME, f"Unexpected error:\n{e}")
-            return
+            return False
+        state["saved"] = order_state()
+        if quiet:
+            return True
+        rows = sum(1 for n in order_rows() if (state["table"].items[n].qty or 0) > 0)
+        combined = ""
+        if rows > len(lines):  # a PLU in more than one row is written once
+            combined = (f"\n{rows:,} rows, with PLUs in more than one row written once "
+                        f"with their quantities added up.")
         _result_dialog(
-            root, "Order saved", f"{out}\n{_plural(len(lines), 'item')} to order.",
+            root, "Order saved", f"{out}\n{_plural(len(lines), 'item')} to order.{combined}",
             [("Open folder", lambda: subprocess.Popen(["explorer", "/select,", out]))],
         )
+        return True
 
     run, set_reason = _footer(frm, "Save order", save)
 
@@ -6876,7 +7339,8 @@ def build_export_page(parent, root, go_home):
 
     refresh()
     hint()
-    return Page(frm, run, go_home, load)
+    return Page(frm, run, go_home, lambda paths: load(paths, add=True), closing=closing,
+                drop_many=True)
 
 
 def enable_file_drop(root, widget, on_drop):
@@ -6937,6 +7401,9 @@ def run_gui():
         page = pages[current["name"]]
         if page.drop is None or root.grab_current() is not None:
             return
+        if page.drop_many:
+            page.drop(list(paths))
+            return
         if len(paths) != 1:
             messagebox.showerror(APP_NAME, "Drop one file at a time.")
             return
@@ -6990,6 +7457,12 @@ def run_gui():
         if back:
             back()
 
+    def on_close():
+        # A page with work not saved may keep the window open
+        if all(page.closing() for page in pages.values() if page.closing):
+            root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
     root.bind("<Return>", on_return)
     root.bind("<Escape>", on_escape)
     show("home")
