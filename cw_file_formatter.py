@@ -65,9 +65,12 @@ Order from export
   in whole Multiple Locks (the file's own quantities are replaced). Only Order Quantity
   can be changed (Days On Hand follows as you type); the list can be sorted by any
   column, searched, filtered by Supplier (if the file has that column), and rows
-  removed with Del. Unit Cost is shown to 2 decimal places. A typed quantity must be
-  a whole number and is rounded up to a multiple of the Multiple Lock: 1 with a lock
-  of 3 becomes 3. Order Quantity and Days On Hand columns are added if the file has
+  removed with Del. Unit Cost is shown in $ to 2 decimal places, with an alert icon above $30.
+  A Multiple Lock of 1 shows as '-'. Active Plano Facings HZ 1 to 10 each have their
+  own shade of blue, palest at 1. The Days On Hand formula shows when the mouse rests on
+  its heading. A typed quantity must be a whole number and is rounded up to a multiple
+  of the Multiple Lock: 1 with a lock of 3 becomes 3; the − and + buttons in each
+  Order Quantity cell (or the - and + keys) step it by one lock, never down to 0. Order Quantity and Days On Hand columns are added if the file has
   none. The listed items (after the search and supplier filter) with an order
   quantity above 0 are written to a two-column CSV (PLU, QTY), no header row, saved
   next to the export as <name>_ORDER.csv.
@@ -88,6 +91,7 @@ import math
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 
 TARGET_HEADER = "PLU"
@@ -1177,6 +1181,8 @@ class ExportTable:
     soh: int
     on_order: int
     exp: int
+    lock: int = None  # the Multiple Lock column
+    facings: int = None  # the Active Plano Facings HZ column
     numeric: list = field(default_factory=list)  # per column: every filled cell is a number
     added: list = field(default_factory=list)  # headers the file didn't have
     removed: int = 0  # rows left out because Days On Hand can't be worked out
@@ -1258,6 +1264,7 @@ def parse_export_rows(rows, source="file"):
         return keys.index(key) if key in keys else None
 
     table = ExportTable(headers, [], plu, qty, days, soh, on_order, exp, added=added)
+    table.lock, table.facings = lock, at(FACINGS_HEADER)
     table.supplier = optional(EXPORT_SUPPLIER_HEADER)
     cost = table.cost = optional(UNIT_COST_HEADER)
     for row in body:
@@ -1327,6 +1334,78 @@ def days_band(days):
     return "days_ok" if days <= EXPORT_DAYS_HIGH else "days_high"
 
 
+# Active Plano Facings HZ 1 to 10 on the export page, as (background, text): blue, palest
+# at 1 and darker with each facing up to navy at 10, the same in both themes. Blue keeps
+# clear of the red, yellow and green of Days On Hand beside it.
+FACINGS_COLORS = (
+    ("#dce9fb", "#0d2a55"),  # 1
+    ("#c0d7f7", "#0d2a55"),  # 2
+    ("#a0c1f1", "#0d2a55"),  # 3
+    ("#80aaea", "#0d2a55"),  # 4
+    ("#6193e0", "#0d2a55"),  # 5
+    ("#4a7fd4", "#ffffff"),  # 6
+    ("#3569c0", "#ffffff"),  # 7
+    ("#2558ad", "#ffffff"),  # 8
+    ("#18448f", "#ffffff"),  # 9
+    ("#0d306e", "#ffffff"),  # 10
+)
+
+
+def facings_color(text):
+    """The (background, text) colours of an Active Plano Facings HZ value; above 10 counts
+    as 10. None if it isn't a number of at least 1."""
+    value = _to_number(text)
+    if value is None or value < 1:
+        return None
+    return FACINGS_COLORS[min(round(value), len(FACINGS_COLORS)) - 1]
+
+
+HIGH_UNIT_COST = 30  # a Unit Cost above this, in $, is marked with an alert icon
+
+
+def format_unit_cost(text):
+    """'12.5' -> '$12.50'; text that isn't a number is left as it is."""
+    value = _to_number(text)
+    return text if value is None else f"${value:,.2f}"
+
+
+def high_cost(text):
+    """Whether a Unit Cost is above HIGH_UNIT_COST."""
+    value = _to_number(text)
+    return value is not None and value > HIGH_UNIT_COST
+
+
+@functools.lru_cache(maxsize=None)
+def _alert_pixels(size, circle, mark):
+    """Rows of RGBA bytes of an alert icon: a circle with an exclamation mark in it,
+    size pixels square (colours as "#rrggbb")."""
+    def rgb(color):
+        return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+    circle, mark = rgb(circle), rgb(mark)
+
+    def color(x, y):  # x, y from 0 to 1
+        if math.hypot(x - 0.5, y - 0.5) > 0.48:
+            return None
+        bar = abs(x - 0.5) <= 0.075 and 0.2 <= y <= 0.6  # the stroke, rounded at its ends
+        bar = bar or any(math.hypot(x - 0.5, y - cy) <= 0.075 for cy in (0.2, 0.6))
+        dot = math.hypot(x - 0.5, y - 0.77) <= 0.085
+        return mark if bar or dot else circle
+
+    steps = [(i + 0.5) / 4 for i in range(4)]  # 4 x 4 samples in each pixel, for smooth edges
+    rows = []
+    for py in range(size):
+        data = bytearray()
+        for px in range(size):
+            hits = [color((px + a) / size, (py + b) / size) for a in steps for b in steps]
+            hits = [c for c in hits if c]
+            n = len(hits) or 1
+            data += bytes(sum(c[i] for c in hits) // n for i in range(3))
+            data.append(255 * len(hits) // 16)
+        rows.append(bytes(data))
+    return tuple(rows)
+
+
 # ---------------------------------------------------------------- GUI
 def enable_high_dpi():
     """Tell Windows we render at native DPI so it doesn't bitmap-stretch (blur) the UI."""
@@ -1364,8 +1443,9 @@ FILE_TYPES = [("Excel or CSV", "*.xlsx *.xlsm *.csv"), ("All files", "*.*")]
 UNCHECKED, CHECKED, PARTLY, BLOCKED = "☐", "☑", "▣", ""
 CHECK_WIDTH = 44  # of the column they are in
 
-# Display scaling: 1.0 at 100%, 1.5 at 150%. Set when the window is made.
+# Display scaling: 1.0 at 100%, 1.5 at 150%, times UI_ZOOM. Set when the window is made.
 _scale = 1.0
+UI_ZOOM = 1.25  # how much bigger than the display scaling the whole window is drawn
 
 LIGHT = {
     "field": "#ffffff", "text": "#1c1c1c", "hint": "#5f6368", "ok": "#1a7f37", "warn": "#b3261e",
@@ -1386,6 +1466,8 @@ LIGHT = {
     # Days On Hand on the export page: (background, text) below, within and above the range
     "days_low": ("#ffe98a", "#5c4600"), "days_ok": ("#bfe8cb", "#0f5a2c"),
     "days_high": ("#f8c4cb", "#8f1530"),
+    # A Unit Cost above HIGH_UNIT_COST: (background, text, alert icon's circle)
+    "cost_high": ("#fde4e1", "#8c1d18", "#d93025"),
 }
 DARK = {
     "field": "#202020", "text": "#fafafa", "hint": "#a8adb3", "ok": "#6ccb5f", "warn": "#ff99a4",
@@ -1401,6 +1483,7 @@ DARK = {
     "heading": ("#262626", "#303030", "#383838"),
     "days_low": ("#5c4b12", "#ffe27a"), "days_ok": ("#1f5233", "#a5e8bb"),
     "days_high": ("#64232f", "#ffb3c0"),
+    "cost_high": ("#4a2220", "#ffb4ab", "#f2675a"),
 }
 
 
@@ -1931,7 +2014,8 @@ def _empty_hint(tree, text):
     "" for none, so it can say why the list is empty."""
     from tkinter import ttk
 
-    label = ttk.Label(tree, style="Empty.TLabel", justify="center")
+    # A CanvasList isn't a widget itself: the message goes on its frame
+    label = ttk.Label(getattr(tree, "frame", tree), style="Empty.TLabel", justify="center")
 
     def check():
         if tree.winfo_ismapped():
@@ -2104,82 +2188,622 @@ def _delete_menu(tree, delete):
     tree.bind("<Button-3>", popup, add="+")
 
 
-class CellBadges:
-    """Coloured boxes over one column's cells of a Treeview, which can only colour whole
-    rows. color_of(iid) gives the name of a (background, text) pair in the theme's
-    colours, or None for no box. Call update() after the list changes; it follows
-    scrolling and resizing by itself."""
+def _tip_window(widget, text, x, y):
+    """A small box of text at screen position x, y, kept on the screen. Destroy it to hide it."""
+    import tkinter as tk
 
-    def __init__(self, tree, color_of):
-        self.tree, self.color_of = tree, color_of
-        self.column = None  # the column's id; None shows no boxes
-        self.labels, self.pending = [], None
-        self.drawn = {}  # label -> what it shows and where, so unchanged ones are left alone
-        tree.bind("<Configure>", lambda e: self.update(), add="+")
-        tree.bind("<B1-Motion>", lambda e: self.update(), add="+")  # resizing a column
-        tree.bind("<ButtonRelease-1>", lambda e: self.update(), add="+")
+    colors = getattr(widget._root(), "colors", LIGHT)
+    tip = tk.Toplevel(widget)
+    tip.overrideredirect(True)
+    tip.attributes("-topmost", True)
+    tk.Label(
+        tip, text=text, justify="left", font="TkDefaultFont", background=colors["field"],
+        foreground=colors["text"], borderwidth=1, relief="solid", padx=_px(8), pady=_px(5),
+    ).pack()
+    tip.update_idletasks()
+    x = min(x, tip.winfo_screenwidth() - tip.winfo_reqwidth() - _px(4))
+    tip.geometry(f"+{max(x, 0)}+{y}")
+    return tip
 
-    def update(self):
+
+class CanvasList:
+    """A list drawn on one Canvas, with the methods of a ttk.Treeview that the Order from
+    export page uses, so it can stand in for one. A Treeview redraws slowly, and boxes
+    laid over its cells as widgets of their own (coloured cells, buttons) more slowly
+    still; on a Canvas all of it is drawn at once, so it scrolls smoothly.
+
+    Only the heading row is a real Treeview, which keeps sorting by clicking a heading
+    and resizing columns by dragging. The rows are drawn below it. Positions given and
+    taken (bbox, identify_row ...) are in this widget, headings included, as a
+    Treeview's are.
+
+    badge_of(iid, column), if set, gives a (background, text) pair for a box over a
+    cell, with a third colour for an alert icon after the text, or None. Set stepper to
+    a column id with can_step(iid, direction) and on_step(iid, direction) for − and +
+    buttons at the two ends of its cells (direction -1 or 1).
+    """
+
+    WHEEL_ROWS = 3  # rows scrolled by a notch of the mouse wheel
+    INSET = 3  # around the boxes and buttons in a cell, in pixels at 100%
+
+    def __init__(self, parent):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.frame = ttk.Frame(parent)
+        self.frame.columnconfigure(0, weight=1)
+        self.frame.rowconfigure(1, weight=1)
+        # The headings: a Treeview without rows
+        self.header = ttk.Treeview(
+            self.frame, show="headings", height=0, selectmode="none", takefocus=0
+        )
+        self.header.grid(row=0, column=0, sticky="ew")
+        self.canvas = tk.Canvas(
+            self.frame, highlightthickness=0, borderwidth=0, takefocus=1,
+            xscrollincrement=1, yscrollincrement=1,
+        )
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.canvas.tk.eval(  # draws a list of items in one call: much faster than one call each
+            "proc ::canvas_list_draw {c items} {$c delete all; "
+            "foreach item $items {$c create {*}$item}}"
+        )
+        self.order, self.position = [], {}  # iids in order; iid -> place in the list
+        self.values, self.tags = {}, {}  # iid -> list of texts; iid -> tags
+        self.tag_looks = {}  # tag -> {"background": ..., "foreground": ...}
+        self.selected, self.focused, self.anchor = [], "", ""
+        self.top = self.left = 0  # scrolled by, in pixels
+        self.target = None  # where the mouse wheel is scrolling smoothly to
+        self.gliding = None  # the timer of the next frame of that scrolling
+        self.glide_at, self.glide_top = 0.0, 0.0  # when the last frame was; where, exactly
+        self.scroll_commands = {"y": None, "x": None}
+        self.last_view = {}
+        self.badge_of = None
+        self.stepper, self.can_step, self.on_step = None, None, None
+        self.hover = None  # (iid, direction) of the button under the mouse
+        self.icons, self.fits = {}, {}
+        self.pending = None
+
+        # Before the bindings the page makes, so a button click doesn't also select
+        pre = f"CanvasList{id(self)}"
+        self.canvas.bindtags((pre, *self.canvas.bindtags()))
+        self.canvas.bind_class(pre, "<Button-1>", self._press)
+        self.canvas.bind_class(pre, "<Motion>", self._motion)
+        self.canvas.bind_class(pre, "<Leave>", lambda e: self._set_hover(None))
+        for key, step in (("Up", -1), ("Down", 1), ("Prior", "page-"), ("Next", "page+"),
+                          ("Home", "first"), ("End", "last")):
+            self.canvas.bind_class(pre, f"<{key}>", lambda e, s=step: self._key(s, False))
+            self.canvas.bind_class(pre, f"<Shift-{key}>", lambda e, s=step: self._key(s, True))
+        self.canvas.bind("<MouseWheel>", self._wheel, add="+")
+        self.canvas.bind("<Shift-MouseWheel>", lambda e: self._scroll_x(-e.delta // 2), add="+")
+        self.header.bind("<MouseWheel>", self._wheel, add="+")
+        self.canvas.bind("<Configure>", lambda e: self.redraw(), add="+")
+        # Dragging a heading's edge resizes its column
+        self.header.bind("<B1-Motion>", lambda e: self.redraw(), add="+")
+        self.header.bind("<ButtonRelease-1>", lambda e: self.redraw(), add="+")
+
+    # --- a widget's methods, passed to the frame it is in
+    def grid(self, **kw):
+        self.frame.grid(**kw)
+
+    @property
+    def master(self):
+        return self.frame.master
+
+    @property
+    def tk(self):  # for Tk variables made with this as their master
+        return self.frame.tk
+
+    def __str__(self):
+        return str(self.frame)
+
+    def winfo_width(self):
+        return self.canvas.winfo_width()
+
+    def winfo_ismapped(self):
+        return self.frame.winfo_ismapped()
+
+    def winfo_toplevel(self):
+        return self.frame.winfo_toplevel()
+
+    def _root(self):
+        return self.frame._root()
+
+    def after(self, *args):
+        return self.frame.after(*args)
+
+    def after_idle(self, *args):
+        return self.frame.after_idle(*args)
+
+    def after_cancel(self, *args):
+        return self.frame.after_cancel(*args)
+
+    def update_idletasks(self):
+        self.frame.update_idletasks()
+
+    def focus_set(self):
+        self.canvas.focus_set()
+
+    def event_generate(self, *args, **kw):
+        self.frame.event_generate(*args, **kw)
+
+    def bind(self, sequence, func, add=None):
+        """Changes of size and virtual events are the frame's; mouse and keys go to the
+        rows and the headings, with y as if from the top of the headings."""
+        if sequence.startswith("<<") or sequence in ("<Configure>", "<Unmap>", "<Map>"):
+            return self.frame.bind(sequence, func, add)
+
+        def from_rows(event):
+            event.y += self.canvas.winfo_y()
+            return func(event)
+
+        self.canvas.bind(sequence, from_rows, add)
+        self.header.bind(sequence, func, add)
+
+    # --- the Treeview's own methods
+    def heading(self, *args, **kw):
+        return self.header.heading(*args, **kw)
+
+    def column(self, column, option=None, **kw):
+        result = self.header.column(column, option, **kw)
+        if kw:
+            self.redraw()
+        return result
+
+    def configure(self, **kw):
+        for axis in ("y", "x"):
+            if f"{axis}scrollcommand" in kw:
+                self.scroll_commands[axis] = kw.pop(f"{axis}scrollcommand")
+        if kw:
+            self.header.configure(**kw)
+            self.redraw()
+
+    def cget(self, key):
+        return self.header.cget(key)
+
+    def __getitem__(self, key):
+        return self.cget(key)
+
+    def tag_configure(self, tag, **kw):
+        self.tag_looks.setdefault(tag, {}).update(kw)
+        self.redraw()
+
+    def get_children(self, item=""):
+        return tuple(self.order)
+
+    def exists(self, iid):
+        return iid in self.position
+
+    def insert(self, parent, index, iid, values=(), tags=()):
+        self.order.append(iid)
+        self.position[iid] = len(self.order) - 1
+        self.values[iid], self.tags[iid] = list(values), tuple(tags)
+        self.redraw()
+        return iid
+
+    def delete(self, *iids):
+        if not iids:
+            return
+        gone = set(iids)
+        self.order = [i for i in self.order if i not in gone]
+        self.position = {iid: n for n, iid in enumerate(self.order)}
+        for iid in gone:
+            self.values.pop(iid, None)
+            self.tags.pop(iid, None)
+        if self.focused in gone:
+            self.focused = ""
+        if any(i in gone for i in self.selected):
+            self.selected = [i for i in self.selected if i not in gone]
+            self.event_generate("<<TreeviewSelect>>", when="tail")
+        self._clamp()
+        self.redraw()
+
+    def item(self, iid, option=None, values=None, tags=None):
+        if option == "values":
+            return tuple(self.values[iid])
+        if option == "tags":
+            return self.tags[iid]
+        if values is not None:
+            self.values[iid] = list(values)
+        if tags is not None:
+            self.tags[iid] = tuple(tags)
+        self.redraw()
+
+    def set(self, iid, column, value=None):
+        n = self._column_index(column)
+        if value is None:
+            row = self.values[iid]
+            return row[n] if n < len(row) else ""
+        row = self.values[iid]
+        row.extend([""] * (n + 1 - len(row)))
+        row[n] = value
+        self.redraw()
+
+    def selection(self):
+        return tuple(self.selected)
+
+    def selection_set(self, items):
+        items = [items] if isinstance(items, str) else list(items)
+        items = [i for i in items if i in self.position]
+        if items != self.selected:
+            self.selected = items
+            self.event_generate("<<TreeviewSelect>>", when="tail")
+            self.redraw()
+
+    def focus(self, iid=None):
+        if iid is None:
+            return self.focused
+        self.focused = iid
+        self.anchor = iid
+        return None
+
+    def see(self, iid):
+        n = self.position.get(iid)
+        if n is None:
+            return
+        self.target = None  # stop the wheel's scrolling
+        rh, view = self.row_height(), self.canvas.winfo_height()
+        if n * rh < self.top:
+            self._scroll_to(n * rh)
+        elif (n + 1) * rh > self.top + view:
+            self._scroll_to((n + 1) * rh - view)
+
+    def bbox(self, iid, column):
+        n = self.position.get(iid)
+        if n is None:
+            return ""
+        rh, view = self.row_height(), self.canvas.winfo_height()
+        y = n * rh - self.top
+        if y + rh <= 0 or y >= view:
+            return ""
+        place = self._column_places().get(column)
+        if place is None:
+            return ""
+        x, width = place
+        x -= self.left
+        if x + width <= 0 or x >= self.canvas.winfo_width():
+            return ""
+        return x, y + self.canvas.winfo_y(), width, rh
+
+    def identify_region(self, x, y):
+        head = self.canvas.winfo_y()
+        if y < head:
+            return self.header.identify_region(x, y)
+        return "cell" if self.identify_row(y) and x < self._total_width() - self.left else "nothing"
+
+    def identify_column(self, x):
+        return self.header.identify_column(x)
+
+    def identify_row(self, y):
+        y -= self.canvas.winfo_y()
+        if y < 0:
+            return ""
+        n = int((y + self.top) // self.row_height())
+        return self.order[n] if 0 <= n < len(self.order) else ""
+
+    def yview(self, *args):
+        """As a scrollbar's command, or with none, the part of the list in sight."""
+        if not args:
+            total = max(len(self.order) * self.row_height(), 1)
+            view = self.canvas.winfo_height()
+            return (self.top / total, min((self.top + view) / total, 1.0))
+        self.target = None
+        if args[0] == "moveto":
+            self._scroll_to(float(args[1]) * len(self.order) * self.row_height())
+        else:
+            self.yview_scroll(int(args[1]), args[2])
+
+    def yview_moveto(self, fraction):
+        self.yview("moveto", fraction)
+
+    def yview_scroll(self, number, what):
+        self.target = None  # stop the wheel's scrolling
+        rh = self.row_height()
+        page = max(self.canvas.winfo_height() // rh - 1, 1)
+        self._scroll_to(self.top + number * rh * (page if what.startswith("page") else 1))
+
+    def xview(self, *args):
+        total = max(self._total_width(), 1)
+        if not args:
+            return (self.left / total, min((self.left + self.canvas.winfo_width()) / total, 1.0))
+        if args[0] == "moveto":
+            self._scroll_x(float(args[1]) * total - self.left)
+        else:
+            step = self.canvas.winfo_width() if args[2].startswith("page") else _px(40)
+            self._scroll_x(int(args[1]) * step)
+
+    def xview_moveto(self, fraction):
+        self.xview("moveto", fraction)
+
+    # --- drawing
+    def row_height(self):
+        from tkinter import ttk
+
+        return int(ttk.Style(self.frame).lookup("Treeview", "rowheight") or _px(28))
+
+    def stepper_room(self):
+        """The width the − and + buttons take from their column."""
+        return 2 * self.row_height() + _px(self.INSET)
+
+    def icon_room(self):
+        """The width an alert icon takes beside a value."""
+        return self.row_height()
+
+    @staticmethod
+    def _column_index(column):
+        return int(column[1:])  # the columns are named c0, c1 ...
+
+    def _column_places(self):
+        """column id -> (x, width), in the order shown, from the left of the list."""
+        places, x = {}, 0
+        shown = self.header["displaycolumns"]
+        if tuple(shown) == ("#all",):
+            shown = self.header["columns"]
+        for column in shown:
+            width = int(self.header.column(column, "width"))
+            places[column] = (x, width)
+            x += width
+        return places
+
+    def _total_width(self):
+        return sum(w for _, w in self._column_places().values())
+
+    def _clamp(self):
+        most = max(len(self.order) * self.row_height() - self.canvas.winfo_height(), 0)
+        self.top = int(min(max(self.top, 0), most))
+        most_x = max(self._total_width() - self.canvas.winfo_width(), 0)
+        self.left = int(min(max(self.left, 0), most_x))
+
+    def _scroll_to(self, top):
+        before = self.top
+        self.top = top
+        self._clamp()
+        if self.top != before:
+            self.draw_now()
+
+    def _scroll_x(self, by):
+        before = self.left
+        self.left += by
+        self._clamp()
+        if self.left != before:
+            self.header.xview_moveto(self.left / max(self._total_width(), 1))
+            self.draw_now()
+
+    GLIDE_TIME = 0.1  # seconds the wheel's scrolling takes to cover most of the way
+
+    def _wheel(self, event):
+        """Scroll smoothly to where the wheel points. Each notch moves the end point on,
+        so spinning the wheel scrolls at an even speed rather than in bursts."""
+        start = self.top if self.target is None else self.target
+        target = start - event.delta / 120 * self.WHEEL_ROWS * self.row_height()
+        most = max(len(self.order) * self.row_height() - self.canvas.winfo_height(), 0)
+        self.target = min(max(target, 0), most)
+        if self.target != self.top and self.gliding is None:  # one glide at a time
+            self.glide_at, self.glide_top = time.perf_counter(), float(self.top)
+            self.gliding = self.frame.after_idle(self._glide)
+        return "break"
+
+    def _glide(self):
+        """One frame of the wheel's scrolling: the farther from the end point, the faster,
+        by the time since the last frame, so it moves evenly however long frames take."""
+        self.gliding = None
+        if self.target is None:  # scrolled some other way meanwhile
+            return
+        now = time.perf_counter()
+        elapsed, self.glide_at = now - self.glide_at, now
+        gap = self.target - self.glide_top
+        if abs(gap) < 1:
+            self._scroll_to(self.target)
+            self.target = None
+            return
+        self.glide_top += gap * (1 - math.exp(-elapsed / self.GLIDE_TIME))
+        before = self.top
+        self._scroll_to(round(self.glide_top))
+        if self.top == before:  # not a whole pixel on yet: wait a little, don't spin
+            self.gliding = self.frame.after(4, self._glide)
+            return
+        self.canvas.update_idletasks()  # show this frame before working out the next
+        # The next frame as soon as the mouse has been seen to: a timer on Windows can
+        # wait up to 16 ms more than asked, which shows as a stutter
+        self.gliding = self.frame.after_idle(self._glide)
+
+    def redraw(self):
+        """Draw the rows again when Tk is next idle, after the changes being made."""
         if self.pending is None:
-            self.pending = self.tree.after_idle(self._draw)
+            self.pending = self.frame.after_idle(self.draw_now)
 
-    def _label(self, n):
+    def draw_now(self):
+        if self.pending is not None:
+            self.frame.after_cancel(self.pending)
+            self.pending = None
+        self._clamp()
+        colors = getattr(self.frame._root(), "colors", LIGHT)
+        self.canvas.configure(background=colors["field"])
+        rh, view, width = self.row_height(), self.canvas.winfo_height(), self.canvas.winfo_width()
+        places = [(c, x - self.left, w) for c, (x, w) in self._column_places().items()]
+        places = [p for p in places if p[1] + p[2] > 0 and p[1] < width]
+        right = self._total_width() - self.left
+        anchors = {c: str(self.header.column(c, "anchor")) for c, _, _ in places}
+        inset, pad = _px(self.INSET), _px(4)
+        selected = set(self.selected)
+        items = []
+        first = self.top // rh
+        for n in range(first, min(len(self.order), (self.top + view) // rh + 1)):
+            iid = self.order[n]
+            y = n * rh - self.top
+            mid = y + rh / 2
+            back, fore = None, colors["text"]
+            for tag in self.tags.get(iid, ()):
+                look = self.tag_looks.get(tag, {})
+                back = look.get("background", back)
+                fore = look.get("foreground", fore)
+            if iid in selected:
+                back = colors["selected"]
+            if back:
+                items.append(("rectangle", 0, y, right, y + rh, "-fill", back, "-width", 0))
+            row = self.values[iid]
+            for column, x, w in places:
+                i = int(column[1:])
+                text = row[i] if i < len(row) else ""
+                color = fore
+                left, room = x + pad, w - 2 * pad
+                badge = self.badge_of(iid, column) if self.badge_of else None
+                if isinstance(badge, str):  # a name in the theme's colours
+                    badge = colors[badge]
+                if badge:
+                    items.append(("rectangle", x + inset, y + 1, x + w - inset, y + rh - 1,
+                                  "-fill", badge[0], "-width", 0))
+                    color = badge[1]
+                if column == self.stepper and w >= 3 * rh:
+                    size = rh - 2 * inset
+                    for direction, bx in ((-1, x + inset), (1, x + w - inset - size)):
+                        on = self.can_step(iid, direction)
+                        fill, hovered, _, _, mark = colors["button" if on else "button_off"]
+                        if on and self.hover == (iid, direction):
+                            fill = hovered
+                        items.append(("rectangle", bx, y + inset, bx + size, y + inset + size,
+                                      "-fill", fill, "-width", 0))
+                        items.append(("text", bx + size / 2, mid, "-text",
+                                      "−" if direction < 0 else "+", "-fill", mark,
+                                      "-font", ("Segoe UI", 11, "bold")))
+                    left, room = x + rh, w - 2 * rh
+                icon = None
+                if badge and len(badge) > 2 and text:
+                    icon = self._icon(round(rh * 0.6), badge[2], badge[0])
+                    room -= icon.width()
+                if not text:
+                    continue
+                text = self._fit(text, room)
+                anchor = anchors.get(column, "w")
+                if anchor == "center":
+                    tx, where = left + room / 2, "center"
+                else:
+                    tx, where = left, "w"
+                if icon:  # the value and the icon together, centred
+                    full = self._measure(text) + icon.width()
+                    start = (left + room / 2 + icon.width() / 2 - full / 2) if anchor == "center" else left
+                    items.append(("text", start, mid, "-text", text, "-anchor", "w",
+                                  "-fill", color, "-font", "TkDefaultFont"))
+                    items.append(("image", start + self._measure(text), mid,
+                                  "-image", icon, "-anchor", "w"))
+                    continue
+                items.append(("text", tx, mid, "-text", text, "-anchor", where,
+                              "-fill", color, "-font", "TkDefaultFont"))
+        self.canvas.tk.call("::canvas_list_draw", self.canvas, tuple(items))
+        self._tell_scrollbars()
+
+    def _tell_scrollbars(self):
+        for axis, view in (("y", self.yview()), ("x", self.xview())):
+            command = self.scroll_commands[axis]
+            if command and self.last_view.get(axis) != view:
+                self.last_view[axis] = view
+                command(*view)
+
+    def _measure(self, text):
+        from tkinter import font
+
+        if text not in self.fits:
+            self.fits[text] = font.nametofont("TkDefaultFont").measure(text)
+        return self.fits[text]
+
+    def _fit(self, text, room):
+        """text cut short with … to fit in room pixels, as needed."""
+        if self._measure(text) <= room:
+            return text
+        key = (text, room)
+        if key not in self.fits:
+            low, high = 0, len(text)
+            while low < high:  # the most characters that fit with the …
+                mid = (low + high + 1) // 2
+                if self._measure(text[:mid].rstrip() + "…") <= room:
+                    low = mid
+                else:
+                    high = mid - 1
+            self.fits[key] = text[:low].rstrip() + "…" if low else ""
+        return self.fits[key]
+
+    def _icon(self, size, circle, background):
+        """An alert icon size pixels square, with room on its left to part it from the text."""
         import tkinter as tk
 
-        while len(self.labels) <= n:
-            # A plain Tk label: many themed ones over a list are slow to draw
-            label = tk.Label(
-                self.tree, anchor="center", borderwidth=0, highlightthickness=0,
-                font="TkDefaultFont",
+        key = (size, circle, background)
+        if key not in self.icons:
+            pixels = _solid(_alert_pixels(size, circle, "#ffffff"), background)
+            gap = bytes.fromhex(background[1:] + "ff") * _px(6)
+            self.icons[key] = tk.PhotoImage(
+                master=self.canvas, data=_png(tuple(gap + row for row in pixels))
             )
-            # Pass the mouse on to the list, so the row can still be clicked
-            for name in ("<Button-1>", "<Double-1>", "<Button-3>"):
-                label.bind(name, lambda e, l=label, name=name: self._forward(e, l, name))
-            label.bind("<MouseWheel>", lambda e: self.tree.event_generate(
-                "<MouseWheel>", delta=e.delta, x=0, y=0
-            ))
-            self.labels.append(label)
-        return self.labels[n]
+        return self.icons[key]
 
-    def _forward(self, event, label, name):
-        x, y = label.winfo_x() + event.x, label.winfo_y() + event.y
-        self.tree.event_generate(
-            name, x=x, y=y, rootx=self.tree.winfo_rootx() + x,
-            rooty=self.tree.winfo_rooty() + y, state=event.state,
+    # --- the mouse and keys
+    def _button_at(self, x, y):
+        """(iid, direction) of the − or + button at x, y on the canvas, or None."""
+        if self.stepper is None:
+            return None
+        iid = self.identify_row(y + self.canvas.winfo_y())
+        place = self._column_places().get(self.stepper)
+        if not iid or place is None:
+            return None
+        left, w = place[0] - self.left, place[1]
+        rh = self.row_height()
+        if w < 3 * rh:
+            return None
+        inset = _px(self.INSET)
+        size = rh - 2 * inset
+        if left + inset <= x <= left + inset + size:
+            return iid, -1
+        if left + w - inset - size <= x <= left + w - inset:
+            return iid, 1
+        return None
+
+    def _set_hover(self, button):
+        if button != self.hover:
+            self.hover = button
+            self.canvas.configure(cursor="hand2" if button and self.can_step(*button) else "")
+            self.redraw()
+
+    def _motion(self, event):
+        self._set_hover(self._button_at(event.x, event.y))
+
+    def _press(self, event):
+        """Click: press a − or + button, or select the row the list's way (Ctrl adds or
+        takes away a row, Shift selects from the last row clicked)."""
+        self.canvas.focus_set()
+        button = self._button_at(event.x, event.y)
+        if button:
+            if self.can_step(*button):
+                self.on_step(*button)
+            return "break"
+        iid = self.identify_row(event.y + self.canvas.winfo_y())
+        if not iid:
+            return None
+        if event.state & 0x4:  # Ctrl
+            chosen = [i for i in self.selected if i != iid]
+            self.selection_set(chosen if iid in self.selected else [*self.selected, iid])
+            self.focus(iid)
+        elif event.state & 0x1 and self.anchor in self.position:  # Shift
+            a, b = sorted((self.position[self.anchor], self.position[iid]))
+            self.selection_set(self.order[a:b + 1])
+            self.focused = iid
+        return None
+
+    def _key(self, step, extend):
+        if not self.order:
+            return "break"
+        n = self.position.get(self.focused, -1)
+        page = max(self.canvas.winfo_height() // self.row_height() - 1, 1)
+        n = {"first": 0, "last": len(self.order) - 1, "page-": n - page, "page+": n + page}.get(
+            step, n + step if isinstance(step, int) else n
         )
-
-    def _draw(self):
-        self.pending = None
-        tree, used = self.tree, 0
-        colors = getattr(tree._root(), "colors", LIGHT)
-        if self.column is not None and tree.winfo_ismapped():
-            seen = False
-            for iid in tree.get_children():
-                box = tree.bbox(iid, self.column)
-                if not box:
-                    if seen:
-                        break  # below the visible rows
-                    continue
-                seen = True
-                color = self.color_of(iid)
-                if not color:
-                    continue
-                x, y, w, h = box
-                label = self._label(used)
-                used += 1
-                background, text = colors[color]
-                inset = _px(3)
-                look = (
-                    tree.set(iid, self.column), background, text,
-                    x + inset, y + 1, max(w - 2 * inset, 1), h - 2,
-                )
-                if self.drawn.get(label) != look:  # each change makes the list redraw
-                    label.configure(text=look[0], background=look[1], foreground=look[2])
-                    label.place(x=look[3], y=look[4], width=look[5], height=look[6])
-                    self.drawn[label] = look
-        for label in self.labels[used:]:
-            if self.drawn.pop(label, None) is not None:
-                label.place_forget()
+        iid = self.order[min(max(n, 0), len(self.order) - 1)]
+        if extend and self.anchor in self.position:
+            a, b = sorted((self.position[self.anchor], self.position[iid]))
+            self.selection_set(self.order[a:b + 1])
+            self.focused = iid
+        else:
+            self.selection_set(iid)
+            self.focus(iid)
+        self.see(iid)
+        return "break"
 
 
 def _scrollbar(widget, orient, row, column, on_scroll=None):
@@ -2193,7 +2817,9 @@ def _scrollbar(widget, orient, row, column, on_scroll=None):
     bar.grid(row=row, column=column, sticky="ns" if vertical else "ew")
 
     def scrolled(first, last):
-        (bar.grid_remove if float(first) <= 0 and float(last) >= 1 else bar.grid)()
+        needed = not (float(first) <= 0 and float(last) >= 1)
+        if needed != bool(bar.winfo_manager()):  # laying out again on each scroll is slow
+            (bar.grid if needed else bar.grid_remove)()
         bar.set(first, last)
         if on_scroll:
             on_scroll()
@@ -2575,9 +3201,15 @@ class CellEditor:
     def __init__(self, tree, on_done, justify="left", on_move=None, on_type=None):
         self.tree, self.on_done, self.justify, self.on_move = tree, on_done, justify, on_move
         self.on_type = on_type
-        self.entry = self.cell = None
-        for event in ("<Configure>", "<Unmap>"):
-            tree.bind(event, lambda e: self.close(), add="+")
+        self.entry = self.cell = self.box = None
+        # A list made bigger or smaller (a message shown below it ...) leaves the cell
+        # where it is: close only if it moved, as when a column is made wider
+        tree.bind("<Configure>", lambda e: self._moved(), add="+")
+        tree.bind("<Unmap>", lambda e: self.close(), add="+")
+
+    def _moved(self):
+        if self.entry is not None and self.tree.bbox(*self.cell) != self.box:
+            self.close()
 
     def open(self, iid, column, text):
         import tkinter as tk
@@ -2602,7 +3234,8 @@ class CellEditor:
         # A coloured box with a thick accent border, so the cell being changed stands out
         colors = getattr(tree._root(), "colors", LIGHT)
         entry = tk.Entry(
-            tree, justify=self.justify, textvariable=var, relief="flat", borderwidth=0,
+            getattr(tree, "frame", tree), justify=self.justify, textvariable=var, relief="flat",
+            borderwidth=0,
             font=("Segoe UI", 10, "bold"), background=colors["edit"],
             foreground=colors["text"], insertbackground=colors["text"],
             selectbackground=colors["selected"], selectforeground=colors["text"],
@@ -2618,7 +3251,7 @@ class CellEditor:
 
             var.trace_add("write", typed)
         entry.place(x=left, y=y, width=min(x + w, tree.winfo_width()) - left, height=h)
-        self.entry, self.cell = entry, (iid, column)
+        self.entry, self.cell, self.box = entry, (iid, column), bbox
 
         def done(apply):
             self.close(apply)
@@ -5217,9 +5850,8 @@ def build_export_page(parent, root, go_home):
     hint_var, total_var, notes_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
     ALL_SUPPLIERS = "All suppliers"
     supplier_var = tk.StringVar(value=ALL_SUPPLIERS)
-    HINT = (f"Click an {ORDER_QTY_HEADER} (✎) to change it  ·  Enter / ↑ ↓ move between "
-            f"rows  ·  Ctrl/Shift + click selects rows  ·  Del removes them  ·  "
-            f"Click a heading to sort")
+    DAYS_FORMULA = (f"{DAYS_ON_HAND_HEADER} = ({ORDER_QTY_HEADER} + {SOH_HEADER} + "
+                    f"{ON_ORDER_LABEL}) ÷ ({EXP_HEADER} ÷ {DAYS_PER_EXP}), rounded up")
     state = {
         "table": None, "path": "", "auto_out": "",
         "shown": [],  # indexes of the items listed, in display order
@@ -5286,18 +5918,14 @@ def build_export_page(parent, root, go_home):
     none_btn.grid(row=0, column=3, padx=(6, 0))
     undo_btn = ttk.Button(days_box, text="↶ Undo", command=lambda: undo())
     undo_btn.grid(row=0, column=4, padx=(6, 0))
-    ttk.Label(
-        days_box, style="Hint.TLabel",
-        text=f"{DAYS_ON_HAND_HEADER} = ({ORDER_QTY_HEADER} + {SOH_HEADER} + {ON_ORDER_LABEL}) ÷ "
-             f"({EXP_HEADER} ÷ {DAYS_PER_EXP}), rounded up",
-    ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
 
     # --- the editor
     list_box = ttk.Frame(body)
     list_box.grid(row=2, column=0, sticky="nsew")
     list_box.columnconfigure(0, weight=1)
     list_box.rowconfigure(0, weight=1)
-    tree = ttk.Treeview(list_box, show="headings", height=8, selectmode="extended")
+    # Drawn on a Canvas, so it scrolls smoothly with its coloured cells and buttons
+    tree = CanvasList(list_box)
     # The heading row is as high as the hidden #0 heading: two lines, so long headings
     # can wrap. The height is only worked out when the style is set, so set it again.
     tree.heading("#0", text="\n")
@@ -5305,14 +5933,66 @@ def build_export_page(parent, root, go_home):
     tree.grid(row=0, column=0, sticky="nsew")
     _empty_hint(tree, lambda: "No items match the search and supplier." if state["table"]
                 else "Choose an exported order file with Browse…, or drop it onto this window.")
-    # Days On Hand coloured: yellow below the range, green in it, red above
-    badges = CellBadges(tree, lambda iid: days_band(state["table"].items[int(iid)].days))
+
+    def cell_color(iid, column):
+        """Days On Hand: yellow below the range, green in it, red above. Active Plano
+        Facings HZ: a colour for each number, see FACINGS_COLORS. Unit Cost: an alert
+        icon above HIGH_UNIT_COST."""
+        table = state["table"]
+        item = table.items[int(iid)]
+        if column == f"c{table.days}":
+            return days_band(item.days)
+        if table.cost is not None and column == f"c{table.cost}":
+            return "cost_high" if high_cost(item.cells[table.cost]) else None
+        if column == f"c{table.facings}":
+            return facings_color(item.cells[table.facings])
+        return None
+
+    def can_step(iid, direction):
+        """+ always; − only while the quantity stays above 0."""
+        item = state["table"].items[int(iid)]
+        return direction > 0 or (item.qty or 0) - lock_step(item.lock) > 0
+
+    tree.badge_of, tree.can_step = cell_color, can_step
+    tree.on_step = lambda iid, direction: step_qty(iid, direction)
+
     # An open entry doesn't scroll with the list, so close it
-    _scrollbar(tree, "vertical", 0, 1, lambda: (editor.close(), badges.update()))
-    _scrollbar(tree, "horizontal", 1, 0, lambda: (editor.close(), badges.update()))
+    _scrollbar(tree, "vertical", 0, 1, lambda: editor.close())
+    _scrollbar(tree, "horizontal", 1, 0, lambda: editor.close())
+
+    # The Days On Hand formula, shown after the mouse rests on its heading for a second
+    tip = {"after": None, "window": None}
+
+    def hide_tip(_=None):
+        if tip["after"]:
+            tree.after_cancel(tip["after"])
+        if tip["window"]:
+            tip["window"].destroy()
+        tip.update(after=None, window=None)
+
+    def show_tip():
+        tip["after"] = None
+        x, y = tree.frame.winfo_pointerxy()
+        tip["window"] = _tip_window(tree.frame, DAYS_FORMULA, x + _px(12), y + _px(20))
+
+    def tip_motion(event):
+        table = state["table"]
+        over = False
+        if table is not None and tree.identify_region(event.x, event.y) in ("heading", "separator"):
+            number = tree.identify_column(event.x)[1:]
+            columns = tree["displaycolumns"]
+            if number.isdigit() and 0 < int(number) <= len(columns):
+                over = columns[int(number) - 1] == f"c{table.days}"
+        if not over:
+            hide_tip()
+        elif not tip["after"] and not tip["window"]:
+            tip["after"] = tree.after(1000, show_tip)
+
+    tree.bind("<Motion>", tip_motion, add="+")
+    tree.bind("<Leave>", hide_tip, add="+")
+    frm.bind("<Unmap>", hide_tip, add="+")
 
     def recolor(colors):
-        badges.update()
         # Striped rows; changed rows tinted; rows not being ordered greyed out
         tree.tag_configure("stripe", background=colors["stripe"])
         tree.tag_configure("changed", background=colors["on"])
@@ -5344,12 +6024,14 @@ def build_export_page(parent, root, go_home):
     def hint(text="", warn=False):
         if not text:
             table = state["table"]
-            if table is None:
-                text = "You can also drop a file onto this window." if root.can_drop else ""
-            else:
-                text = HINT
+            if table is None and root.can_drop:
+                text = "You can also drop a file onto this window."
         hint_var.set(text)
         hint_lbl.configure(style="Warn.TLabel" if warn else "Hint.TLabel")
+        if text:  # no empty line when there is nothing to say
+            hint_lbl.grid()
+        else:
+            hint_lbl.grid_remove()
 
     def show_notes():
         """What loading the file changed: rows left out, quantities rounded, columns added."""
@@ -5375,6 +6057,10 @@ def build_export_page(parent, root, go_home):
         table = state["table"]
         values = list(item.cells)
         values[table.qty] = "" if item.qty is None else _format_qty(item.qty)
+        if _to_number(values[table.lock]) == 1:
+            values[table.lock] = "-"  # a lock of 1 is no lock
+        if table.cost is not None:
+            values[table.cost] = format_unit_cost(values[table.cost])
         return values
 
     def draw_row(idx):
@@ -5388,7 +6074,6 @@ def build_export_page(parent, root, go_home):
             if not item.qty or item.qty <= 0:
                 tags.append("none")
             tree.item(str(idx), values=row_values(item), tags=tags)
-            badges.update()
 
     def redraw_all():
         """Draw every listed row again, e.g. so the stripes alternate after rows go."""
@@ -5419,7 +6104,7 @@ def build_export_page(parent, root, go_home):
         from tkinter import font
 
         table = state["table"]
-        badges.column = f"c{table.days}"
+        tree.stepper = f"c{table.qty}"
         names = font.names()
         cell_font = font.nametofont("TkDefaultFont")
         head_font = font.nametofont("TkHeadingFont" if "TkHeadingFont" in names else "TkDefaultFont")
@@ -5434,6 +6119,10 @@ def build_export_page(parent, root, go_home):
             heading = max(
                 head_font.measure(line) for line in heading_lines(heading_label(i), " ▼")
             )
+            if i == table.qty:
+                content += tree.stepper_room()  # the − and + buttons at its two ends
+            if i == table.cost and any(high_cost(it.cells[i]) for it in table.items):
+                content += tree.icon_room()  # an alert icon beside the value
             natural.append((content + _px(16), heading + _px(14)))
             numeric = table.numeric[i] or i in (table.qty, table.days)
             tree.column(
@@ -5569,6 +6258,7 @@ def build_export_page(parent, root, go_home):
 
     def sort_by(col):
         """Sort up, then down, then back to the file's order."""
+        hide_tip()
         editor.close()
         prev, descending = state["sort"]
         if col != prev:
@@ -5641,9 +6331,6 @@ def build_export_page(parent, root, go_home):
         col = table.qty
         item = table.items[idx]
         editor.open(str(idx), f"c{col}", row_values(item)[col])
-        step = lock_step(item.lock)
-        lock = f" It goes up to a multiple of {step}." if step > 1 else ""
-        hint("Type a whole number. Clear it or type 0 to leave the item out." + lock)
 
     def check(item, col, text):
         """What typing text in a column means: (value, message, problem).
@@ -5727,10 +6414,42 @@ def build_export_page(parent, root, go_home):
         tree.selection_set(row)
         tree.focus(row)
         start_edit(shown[n], int(column[1:]))
-        if message != HINT:
-            hint_var.set(message)
+        if message:
+            hint(message)
 
     editor = CellEditor(tree, edited, "center", move_edit, preview)
+
+    def step_qty(iid, direction):
+        """− or +: change an item's Order Quantity by one Multiple Lock (by 1 if none),
+        never down to 0."""
+        table = state["table"]
+        if table is None or not tree.exists(iid) or not editor.close():
+            return
+        idx = int(iid)
+        item = table.items[idx]
+        qty = (item.qty or 0) + direction * lock_step(item.lock)
+        if qty <= 0:
+            return
+        state["undo"].append([(idx, "qty", item.qty)])
+        item.qty = qty
+        table.update_days(item)
+        hint()
+        draw_row(idx)
+        update_totals()
+        tree.selection_set(iid)
+        tree.focus(iid)
+        tree.focus_set()
+
+    def on_step_key(direction):
+        row = tree.focus()
+        if row.isdigit() and tree.exists(row):
+            step_qty(row, direction)
+        return "break"
+
+    for key in ("<plus>", "<KP_Add>"):
+        tree.bind(key, lambda e: on_step_key(1))
+    for key in ("<minus>", "<KP_Subtract>"):
+        tree.bind(key, lambda e: on_step_key(-1))
 
     def undo():
         editor.close(False)
@@ -5923,11 +6642,6 @@ def build_export_page(parent, root, go_home):
             out_var.set(os.path.normpath(path))
 
     ttk.Button(out_box, text="Save as…", command=browse_output).grid(row=0, column=2)
-    ttk.Label(
-        out_box, style="Hint.TLabel",
-        text="PLU, QTY with no header row: the items listed (after the search and supplier "
-             "filter) with an order quantity above 0",
-    ).grid(row=1, column=1, sticky="w", padx=6)
     out_var.trace_add("write", lambda *_: None if out_entry.focus_get() is out_entry else _show_end(out_entry))
     out_var.trace_add("write", lambda *_: update_ready())
 
@@ -6008,6 +6722,9 @@ def run_gui():
     set_window_icon(root)
 
     global _scale
+    # Everything bigger than the display scaling alone makes it: fonts in points follow
+    # Tk's scaling, and sizes in pixels follow _scale, which is worked out from it
+    root.tk.call("tk", "scaling", float(root.tk.call("tk", "scaling")) * UI_ZOOM)
     _scale = root.winfo_fpixels("1i") / 96
     root.on_theme, root.dark = [], bool(get_setting("dark", False))
     root.dark_var = tk.BooleanVar(value=root.dark)
