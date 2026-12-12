@@ -65,15 +65,20 @@ Order from export
   in whole Multiple Locks (the file's own quantities are replaced). Only Order Quantity
   can be changed (Days On Hand follows as you type); the list can be sorted by any
   column, searched, filtered by Supplier (if the file has that column), and rows
-  removed with Del. Unit Cost is shown in $ to 2 decimal places, with an alert icon above $30.
-  A Multiple Lock of 1 shows as '-'. Active Plano Facings HZ 1 to 10 each have their
-  own shade of blue, palest at 1. The Days On Hand formula shows when the mouse rests on
-  its heading. A typed quantity must be a whole number and is rounded up to a multiple
-  of the Multiple Lock: 1 with a lock of 3 becomes 3; the − and + buttons in each
-  Order Quantity cell (or the - and + keys) step it by one lock, never down to 0. Order Quantity and Days On Hand columns are added if the file has
-  none. The listed items (after the search and supplier filter) with an order
-  quantity above 0 are written to a two-column CSV (PLU, QTY), no header row, saved
-  next to the export as <name>_ORDER.csv.
+  removed with Del. Deleted rows can be shown, greyed out, with the rows loading left out (already on
+  order, or no Days On Hand): changing one's quantity, or Restore on the right-click
+  menu, puts it in the order. A quantity that isn't the exported file's shows the
+  file's beside it ("file 6"). Unit Cost is shown in $ to 2
+  decimal places, with an alert icon above $30. A Multiple Lock of 1 shows as '-'.
+  Active Plano Facings HZ 1 to 10 each have their own shade of blue, palest at 1. The
+  Days On Hand formula and its colours show when the mouse rests on its heading. A
+  typed quantity must be a whole number and is rounded up to a multiple of the
+  Multiple Lock: 1 with a lock of 3 becomes 3; the − and + buttons in each Order
+  Quantity cell (or the - and + keys) step it by one lock, never down to 0. Order
+  Quantity and Days On Hand columns are added if the file has none. The items that
+  pass the search and supplier filter, aren't deleted and have an order quantity
+  above 0 are written to a two-column CSV (PLU, QTY), no header row, saved next to
+  the export as <name>_ORDER.csv.
 
 Usage:
   - Double-click the exe and pick a task on the home page (files can be dropped
@@ -1164,11 +1169,16 @@ class ExportItem:
     lock: float = None  # Multiple Lock, if it is a number above 0
     read: float = None  # Order Quantity as written in the file
     loaded: list = field(default_factory=list)  # cells after loading, to tell what changed
-    deleted: bool = False  # taken off the list by the user
+    deleted: bool = False  # off the list: by the user, or left out on loading
+    # Why loading left it out (it starts deleted): ON_ORDER or NO_DAYS; "" if it didn't
+    left_out: str = ""
+
+    ON_ORDER, NO_DAYS = "on order", "no days"
 
     @property
     def changed(self):
-        return self.deleted or self.qty != self.original or self.cells != self.loaded
+        return (self.deleted != bool(self.left_out) or self.qty != self.original
+                or self.cells != self.loaded)
 
 
 @dataclass
@@ -1209,8 +1219,9 @@ def parse_export_rows(rows, source="file"):
 
     Order Quantity and Days On Hand columns are added when the file has none. Days On
     Hand is always worked out again, see days_on_hand; rows where it can't be (SOH '?',
-    EXP 0 ...) are left out, and so are rows already on order (On Order isn't 0). Only
-    the columns in EXPORT_COLUMNS are kept, in that order.
+    EXP 0 ...) are left out, and so are rows already on order (On Order isn't 0): they
+    are kept as items that start deleted (see ExportItem.left_out), so they can be
+    shown and put back. Only the columns in EXPORT_COLUMNS are kept, in that order.
     """
     if not any(any(str(c).strip() for c in r) for r in rows):
         raise ExtractError(f"The {source} is empty.")
@@ -1269,9 +1280,6 @@ def parse_export_rows(rows, source="file"):
     cost = table.cost = optional(UNIT_COST_HEADER)
     for row in body:
         cells = [_one_line(_cell(row, ci)) if ci is not None else "" for ci, _ in columns]
-        if _to_number(cells[on_order]) != 0:  # already on order (blank counts as 0)
-            table.on_order_out += 1
-            continue
         if _is_number(cells[plu]):
             cells[plu] = _plu_key(cells[plu])
         if cost is not None and _to_number(cells[cost]) is not None:
@@ -1284,20 +1292,25 @@ def parse_export_rows(rows, source="file"):
         item.qty = item.original = suggest_qty(
             *(cells[c] for c in table.inputs), item.lock
         )
-        if item.qty is None:  # Days On Hand can't be worked out
+        if _to_number(cells[on_order]) != 0:  # already on order (blank counts as 0)
+            item.left_out = ExportItem.ON_ORDER
+            table.on_order_out += 1
+        elif item.qty is None:  # Days On Hand can't be worked out
+            item.left_out = ExportItem.NO_DAYS
             table.removed += 1
-            continue
+        item.deleted = bool(item.left_out)
         table.update_days(item)
         item.loaded = list(cells)
         table.items.append(item)
-    if not table.items:
+    if all(i.left_out for i in table.items):
         raise ExtractError(
             f"Every item in the {source} is already on order ({ON_ORDER_LABEL} isn't 0) or "
             f"Days On Hand can't be worked out for it (SOH is ? or EXP is 0), so there is "
             f"nothing to show."
         )
-    table.numeric = [
-        all(_to_number(i.cells[c]) is not None for i in table.items if i.cells[c])
+    table.numeric = [  # of the rows kept: SOH '?' in one left out doesn't count
+        all(_to_number(i.cells[c]) is not None for i in table.items
+            if i.cells[c] and not i.left_out)
         for c in range(len(columns))
     ]
     return table
@@ -2220,7 +2233,8 @@ class CanvasList:
     badge_of(iid, column), if set, gives a (background, text) pair for a box over a
     cell, with a third colour for an alert icon after the text, or None. Set stepper to
     a column id with can_step(iid, direction) and on_step(iid, direction) for − and +
-    buttons at the two ends of its cells (direction -1 or 1).
+    buttons at the two ends of its cells (direction -1 or 1). note_of(iid, column), if
+    set, gives a short note drawn small and grey after a cell's value, or None.
     """
 
     WHEEL_ROWS = 3  # rows scrolled by a notch of the mouse wheel
@@ -2257,7 +2271,8 @@ class CanvasList:
         self.glide_at, self.glide_top = 0.0, 0.0  # when the last frame was; where, exactly
         self.scroll_commands = {"y": None, "x": None}
         self.last_view = {}
-        self.badge_of = None
+        self.badge_of = self.note_of = None
+        self.note_font = None  # made when first needed
         self.stepper, self.can_step, self.on_step = None, None, None
         self.hover = None  # (iid, direction) of the button under the mouse
         self.icons, self.fits = {}, {}
@@ -2672,6 +2687,17 @@ class CanvasList:
                     room -= icon.width()
                 if not text:
                     continue
+                note = self.note_of(iid, column) if self.note_of else None
+                if note and not icon:  # the value, then the note small and grey
+                    width = self.note_room(note)
+                    text = self._fit(text, room - width)
+                    full = self._measure(text) + width
+                    start = left + (room - full) / 2 if anchors.get(column) == "center" else left
+                    items.append(("text", start, mid, "-text", text, "-anchor", "w",
+                                  "-fill", color, "-font", "TkDefaultFont"))
+                    items.append(("text", start + full, mid, "-text", note, "-anchor", "e",
+                                  "-fill", colors["hint"], "-font", self._note_font()))
+                    continue
                 text = self._fit(text, room)
                 anchor = anchors.get(column, "w")
                 if anchor == "center":
@@ -2704,6 +2730,17 @@ class CanvasList:
         if text not in self.fits:
             self.fits[text] = font.nametofont("TkDefaultFont").measure(text)
         return self.fits[text]
+
+    def _note_font(self):
+        from tkinter import font
+
+        if self.note_font is None:
+            self.note_font = font.Font(root=self.canvas, family="Segoe UI", size=8)
+        return self.note_font
+
+    def note_room(self, text):
+        """The width a note takes beside a value, the gap before it included."""
+        return self._note_font().measure(text) + _px(6)
 
     def _fit(self, text, room):
         """text cut short with … to fit in room pixels, as needed."""
@@ -3211,6 +3248,27 @@ class CellEditor:
         if self.entry is not None and self.tree.bbox(*self.cell) != self.box:
             self.close()
 
+    def follow(self):
+        """After the list scrolls: move the entry with its cell, or close it if the cell
+        is out of sight."""
+        if self.entry is None:
+            return
+        tree = self.tree
+        box = tree.bbox(*self.cell)
+        canvas = getattr(tree, "canvas", None)
+        if box and canvas is not None:  # a CanvasList: not over its headings or past its end
+            top = canvas.winfo_y()
+            if box[1] < top or box[1] + box[3] > top + canvas.winfo_height():
+                box = ""
+        if not box or canvas is None:  # a Treeview: no telling where it went
+            self.close()
+            return
+        if box != self.box:
+            x, y, w, h = box
+            left = max(x, 0)
+            self.entry.place(x=left, y=y, width=min(x + w, tree.winfo_width()) - left, height=h)
+            self.box = box
+
     def open(self, iid, column, text):
         import tkinter as tk
 
@@ -3278,6 +3336,11 @@ class CellEditor:
         else:
             entry.bind("<Return>", lambda e: done(True))
         entry.bind("<Tab>", lambda e: done(True))
+        # The wheel scrolls the list while typing; the entry moves with its cell (follow)
+        target = getattr(tree, "canvas", tree)
+        entry.bind("<MouseWheel>", lambda e: target.event_generate(
+            "<MouseWheel>", delta=e.delta, x=0, y=0
+        ) or "break")
         entry.bind("<Escape>", lambda e: done(False))
         entry.bind("<FocusOut>", lambda e: tree.after(50, left_entry))
         entry.focus_set()
@@ -5851,12 +5914,17 @@ def build_export_page(parent, root, go_home):
     ALL_SUPPLIERS = "All suppliers"
     supplier_var = tk.StringVar(value=ALL_SUPPLIERS)
     DAYS_FORMULA = (f"{DAYS_ON_HAND_HEADER} = ({ORDER_QTY_HEADER} + {SOH_HEADER} + "
-                    f"{ON_ORDER_LABEL}) ÷ ({EXP_HEADER} ÷ {DAYS_PER_EXP}), rounded up")
+                    f"{ON_ORDER_LABEL}) ÷ ({EXP_HEADER} ÷ {DAYS_PER_EXP}), rounded up\n"
+                    f"Yellow: under {EXPORT_DAYS_LOW} days  ·  Green: {EXPORT_DAYS_LOW} to "
+                    f"{EXPORT_DAYS_HIGH}  ·  Red: over {EXPORT_DAYS_HIGH}")
     state = {
         "table": None, "path": "", "auto_out": "",
-        "shown": [],  # indexes of the items listed, in display order
+        # Indexes of the items listed, in display order: those that pass the search and
+        # the supplier filter, and the deleted ones too if they are shown
+        "shown": [],
         "sort": (None, False),  # column index or None (file order), descending
-        # Each step: [(item index, "qty", Order Quantity before) or (item index, "deleted", None)]
+        # Each step: [(item index, "qty", Order Quantity before), (item index, "deleted",
+        # None) or (item index, "undeleted", None)]
         "undo": [],
         "natural": [],  # per column: (width wanted for the values, for the heading)
         "pos": {},  # item index -> place in the list, for the stripes
@@ -5899,6 +5967,12 @@ def build_export_page(parent, root, go_home):
     )
     supplier_box.grid(row=0, column=4, padx=(6, 0))
     supplier_var.trace_add("write", lambda *_: refresh())
+    # Deleted rows, and those loading left out, listed greyed out so they can be put back
+    show_deleted = tk.BooleanVar(value=False)
+    ttk.Checkbutton(find_box, text="Show deleted items", variable=show_deleted).grid(
+        row=1, column=0, columnspan=5, sticky="w", pady=(_px(6), 0)
+    )
+    show_deleted.trace_add("write", lambda *_: refresh(keep_place=True))
 
     # Set the order quantities for a Days On Hand
     days_box = ttk.LabelFrame(
@@ -5931,7 +6005,7 @@ def build_export_page(parent, root, go_home):
     tree.heading("#0", text="\n")
     tree.configure(style="Treeview")
     tree.grid(row=0, column=0, sticky="nsew")
-    _empty_hint(tree, lambda: "No items match the search and supplier." if state["table"]
+    _empty_hint(tree, lambda: "No items match the search and filters." if state["table"]
                 else "Choose an exported order file with Browse…, or drop it onto this window.")
 
     def cell_color(iid, column):
@@ -5940,6 +6014,8 @@ def build_export_page(parent, root, go_home):
         icon above HIGH_UNIT_COST."""
         table = state["table"]
         item = table.items[int(iid)]
+        if item.deleted:
+            return None  # greyed out
         if column == f"c{table.days}":
             return days_band(item.days)
         if table.cost is not None and column == f"c{table.cost}":
@@ -5953,12 +6029,30 @@ def build_export_page(parent, root, go_home):
         item = state["table"].items[int(iid)]
         return direction > 0 or (item.qty or 0) - lock_step(item.lock) > 0
 
-    tree.badge_of, tree.can_step = cell_color, can_step
+    def file_qty(item):
+        """The Order Quantity in the exported file, or None if it had none (no column,
+        or a blank cell)."""
+        if ORDER_QTY_HEADER in state["table"].added:
+            return None
+        return item.read
+
+    def qty_note(iid, column):
+        """Beside an Order Quantity that isn't the exported file's: what the file had."""
+        table = state["table"]
+        if column != f"c{table.qty}":
+            return None
+        item = table.items[int(iid)]
+        value = file_qty(item)
+        if value is None or (item.qty or 0) == value:
+            return None
+        return f"file {_format_qty(value)}"
+
+    tree.badge_of, tree.can_step, tree.note_of = cell_color, can_step, qty_note
     tree.on_step = lambda iid, direction: step_qty(iid, direction)
 
-    # An open entry doesn't scroll with the list, so close it
-    _scrollbar(tree, "vertical", 0, 1, lambda: editor.close())
-    _scrollbar(tree, "horizontal", 1, 0, lambda: editor.close())
+    # An open entry moves with its cell as the list scrolls
+    _scrollbar(tree, "vertical", 0, 1, lambda: editor.follow())
+    _scrollbar(tree, "horizontal", 1, 0, lambda: editor.follow())
 
     # The Days On Hand formula, shown after the mouse rests on its heading for a second
     tip = {"after": None, "window": None}
@@ -5997,6 +6091,7 @@ def build_export_page(parent, root, go_home):
         tree.tag_configure("stripe", background=colors["stripe"])
         tree.tag_configure("changed", background=colors["on"])
         tree.tag_configure("none", foreground=colors["off"])
+        tree.tag_configure("deleted", foreground=colors["off"])
 
     root.on_theme.append(recolor)
 
@@ -6049,6 +6144,8 @@ def build_export_page(parent, root, go_home):
             if table.added:
                 notes.append(f"no {' or '.join(table.added)} column in the file, so "
                              f"{'it was' if len(table.added) == 1 else 'they were'} added")
+        if table is not None and (table.on_order_out or table.removed):
+            notes.append("Tick Show deleted items to see the rows left out")
         text = ".  ".join(notes)
         notes_var.set(text[:1].upper() + text[1:] + ("." if text else ""))
 
@@ -6067,11 +6164,13 @@ def build_export_page(parent, root, go_home):
         item = state["table"].items[idx]
         if tree.exists(str(idx)):
             tags = []
-            if item.changed:
+            if item.changed and not item.deleted:
                 tags.append("changed")
             elif state["pos"].get(idx, 0) % 2:
                 tags.append("stripe")
-            if not item.qty or item.qty <= 0:
+            if item.deleted:
+                tags.append("deleted")
+            elif not item.qty or item.qty <= 0:
                 tags.append("none")
             tree.item(str(idx), values=row_values(item), tags=tags)
 
@@ -6121,6 +6220,9 @@ def build_export_page(parent, root, go_home):
             )
             if i == table.qty:
                 content += tree.stepper_room()  # the − and + buttons at its two ends
+                # and "file 12" beside a quantity that isn't the exported file's
+                widest = max((it.read or 0 for it in table.items), default=0)
+                content += tree.note_room(f"file {_format_qty(widest)}")
             if i == table.cost and any(high_cost(it.cells[i]) for it in table.items):
                 content += tree.icon_room()  # an alert icon beside the value
             natural.append((content + _px(16), heading + _px(14)))
@@ -6220,10 +6322,24 @@ def build_export_page(parent, root, go_home):
 
         return key
 
-    def found(item):
+    def in_order(item):
+        """Whether an item passes the search and the supplier filter: these are the rows
+        saved and totalled. Deleted ones aren't."""
+        return not item.deleted and matches(item)
+
+    def order_rows():
+        """Indexes of the items that are saved and totalled, in file order."""
         table = state["table"]
-        if item.deleted:
-            return False
+        return [n for n, item in enumerate(table.items) if in_order(item)]
+
+    def listed(item):
+        """Whether an item is listed: it passes the search and the supplier filter, and
+        isn't deleted unless deleted items are shown."""
+        return (show_deleted.get() or not item.deleted) and matches(item)
+
+    def matches(item):
+        """Whether an item passes the search and the supplier filter."""
+        table = state["table"]
         supplier = supplier_var.get()
         if (table.supplier is not None and supplier != ALL_SUPPLIERS
                 and item.cells[table.supplier] != supplier):
@@ -6232,7 +6348,7 @@ def build_export_page(parent, root, go_home):
         return all(word in text for word in search_var.get().upper().split())
 
     def refresh(*_, keep_place=False):
-        """List the items that pass the search and supplier filter, in the chosen order."""
+        """List the items that pass the search and the filters, in the chosen order."""
         editor.close()
         place = tree.yview()[0]
         tree.delete(*tree.get_children())
@@ -6241,7 +6357,7 @@ def build_export_page(parent, root, go_home):
             state["shown"] = []
             update_totals()
             return
-        shown = [i for i, item in enumerate(table.items) if found(item)]
+        shown = [i for i, item in enumerate(table.items) if listed(item)]
         col, descending = state["sort"]
         if col is not None:
             keys = {i: sort_key(col)(i) for i in shown}
@@ -6279,9 +6395,9 @@ def build_export_page(parent, root, go_home):
             status_var.set("")
             update_ready()
             return
-        shown = state["shown"]
-        lines = export_order_lines(table, shown)
-        ordered = [table.items[n] for n in shown if table.items[n].qty and table.items[n].qty > 0]
+        rows = order_rows()  # not the deleted rows, even when they are listed
+        lines = export_order_lines(table, rows)
+        ordered = [table.items[n] for n in rows if table.items[n].qty and table.items[n].qty > 0]
         units = sum(i.qty for i in ordered)
         total = f"{_plural(len(lines), 'item')} to order  ·  {_format_qty(round(units, 6))} units"
         if table.cost is not None:  # what the order costs, from the Unit Cost column
@@ -6291,12 +6407,14 @@ def build_export_page(parent, root, go_home):
         total_var.set(total)
         suggest_out(ordered)
         deleted = sum(i.deleted for i in table.items)
+        kept = len(table.items) - deleted
         changed = sum(i.changed and not i.deleted for i in table.items)
-        hidden = len(table.items) - deleted - len(shown)
+        # Deleted by the user: the rows left out on loading are told of in the notes
+        deleted = sum(i.deleted and not i.left_out for i in table.items)
+        shown = sum(not table.items[n].deleted for n in state["shown"])
         status_var.set("  ·  ".join(
             text for n, text in (
-                (len(shown), f"{len(shown):,} of {len(table.items) - deleted:,} rows listed"
-                 if hidden else ""),
+                (1, f"{shown:,} of {kept:,} rows listed" if shown != kept else ""),
                 (changed, f"{changed:,} changed"), (deleted, f"{deleted:,} deleted"),
             ) if n and text
         ))
@@ -6321,6 +6439,19 @@ def build_export_page(parent, root, go_home):
             state["auto_out"] = suggested
 
     # --- changing values
+    def set_qty(idx, qty, step):
+        """Give an item a new Order Quantity, noting in step (an undo step) how to put it
+        back. A deleted item that is given one is no longer deleted."""
+        table = state["table"]
+        item = table.items[idx]
+        step.append((idx, "qty", item.qty))
+        if item.deleted:
+            item.deleted = False
+            step.append((idx, "undeleted", None))
+        item.qty = qty
+        table.update_days(item)
+        draw_row(idx)
+
     def editable():
         return (state["table"].qty,)  # only the Order Quantity can be changed
 
@@ -6391,13 +6522,12 @@ def build_export_page(parent, root, go_home):
         if problem:
             draw_row(idx)
             return False
-        if value == item.qty:
+        if value == item.qty:  # e.g. Enter to move on: a deleted row stays deleted
             draw_row(idx)
             return True
-        state["undo"].append([(idx, "qty", item.qty)])
-        item.qty = value
-        table.update_days(item)
-        draw_row(idx)
+        step = []
+        set_qty(idx, value, step)
+        state["undo"].append(step)
         update_totals()
         return True
 
@@ -6430,11 +6560,10 @@ def build_export_page(parent, root, go_home):
         qty = (item.qty or 0) + direction * lock_step(item.lock)
         if qty <= 0:
             return
-        state["undo"].append([(idx, "qty", item.qty)])
-        item.qty = qty
-        table.update_days(item)
+        step = []
+        set_qty(idx, qty, step)
+        state["undo"].append(step)
         hint()
-        draw_row(idx)
         update_totals()
         tree.selection_set(iid)
         tree.focus(iid)
@@ -6457,18 +6586,21 @@ def build_export_page(parent, root, go_home):
             return
         table = state["table"]
         step = state["undo"].pop()
-        undeleted = False
-        for idx, what, old in step:
+        relist = False  # rows deleted or put back: the list changes
+        for idx, what, old in reversed(step):
             item = table.items[idx]
             if what == "deleted":  # a deleted row: put it back
                 item.deleted = False
-                undeleted = True
+                relist = True
+            elif what == "undeleted":  # a row put back by changing it: delete it again
+                item.deleted = True
+                relist = True
             else:
                 item.qty = old
                 table.update_days(item)
         hint()
-        rows = [str(idx) for idx, _, _ in step]
-        if undeleted:
+        rows = list(dict.fromkeys(str(idx) for idx, _, _ in step))
+        if relist:
             refresh(keep_place=True)
         else:
             for row in rows:
@@ -6505,21 +6637,22 @@ def build_export_page(parent, root, go_home):
             hint(f"'{text}' isn't a number of days above 0, so nothing was changed.", True)
             return
         target = round(target, 6)
-        rows = [int(r) for r in tree.selection() if r.isdigit()] or list(state["shown"])
+        # The selected rows (a deleted one comes back), else those listed and not deleted
+        rows = [int(r) for r in tree.selection() if r.isdigit()] or [
+            n for n in state["shown"] if not table.items[n].deleted
+        ]
         step = []
         for idx in rows:
             item = table.items[idx]
             qty = suggest_qty(*(item.cells[c] for c in table.inputs), item.lock, target)
             if qty is not None and qty != item.qty:
-                step.append((idx, "qty", item.qty))
-                item.qty = qty
-                table.update_days(item)
-                draw_row(idx)
+                set_qty(idx, qty, step)
         if step:
             state["undo"].append(step)
         update_totals()
+        changed = len({idx for idx, _, _ in step})
         hint(f"{ORDER_QTY_HEADER} set for {DAYS_ON_HAND_HEADER} {_format_qty(target)} on "
-             f"{_plural(len(rows), 'row')}: {len(step):,} changed.")
+             f"{_plural(len(rows), 'row')}: {changed:,} changed.")
 
     def on_click(event):
         table = state["table"]
@@ -6549,16 +6682,25 @@ def build_export_page(parent, root, go_home):
         rows = [r for r in tree.selection() if r.isdigit() and tree.exists(r)]
         if not rows and tree.focus().isdigit() and tree.exists(tree.focus()):
             rows = [tree.focus()]
-        if state["table"] is None or not rows:
+        if state["table"] is None:
+            return "break"
+        rows = [r for r in rows if not state["table"].items[int(r)].deleted]
+        if not rows:
             return "break"
         editor.close(False)
         shown = state["shown"]
         n = min(shown.index(int(r)) for r in rows)
         for row in rows:
-            idx = int(row)
-            state["table"].items[idx].deleted = True
-            shown.remove(idx)
+            state["table"].items[int(row)].deleted = True
         state["undo"].append([(int(r), "deleted", None) for r in rows])
+        if show_deleted.get():  # they stay listed, greyed out
+            for row in rows:
+                draw_row(int(row))
+            hint()
+            update_totals()
+            return "break"
+        for row in rows:
+            shown.remove(int(row))
         tree.delete(*rows)
         redraw_all()
         if shown:  # select the row that took their place
@@ -6574,7 +6716,51 @@ def build_export_page(parent, root, go_home):
     tree.bind("<Return>", on_key)
     tree.bind("<F2>", on_key)
     tree.bind("<Delete>", delete_row)
-    _delete_menu(tree, delete_row)
+
+    def selected_rows():
+        return [int(r) for r in tree.selection() if r.isdigit() and tree.exists(r)]
+
+    def restore_rows():
+        """Put the selected deleted rows back in the order."""
+        table = state["table"]
+        editor.close(False)
+        rows = [idx for idx in selected_rows() if table.items[idx].deleted]
+        for idx in rows:
+            table.items[idx].deleted = False
+            draw_row(idx)
+        if rows:
+            state["undo"].append([(idx, "undeleted", None) for idx in rows])
+        hint()
+        update_totals()
+
+    def row_menu(event):
+        """Right-click a row: delete it or put it back; all the selected rows if it is one
+        of them."""
+        iid = tree.identify_row(event.y)
+        if state["table"] is None or not iid.isdigit():
+            return None
+        if iid not in tree.selection():
+            tree.selection_set(iid)
+        tree.focus(iid)
+        items = [state["table"].items[idx] for idx in selected_rows()]
+
+        def rows(n):
+            return "row" if n == 1 else f"{n} rows"
+
+        deleted = sum(i.deleted for i in items)
+        kept = len(items) - deleted
+        menu = tk.Menu(tree.frame, tearoff=False)
+        if kept:
+            menu.add_command(label=f"Delete {rows(kept)}", command=delete_row)
+        if deleted:
+            menu.add_command(label=f"Restore {rows(deleted)}", command=restore_rows)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    tree.bind("<Button-3>", row_menu, add="+")
     tree.bind("<Control-z>", lambda e: undo())
 
     # --- reading the file
@@ -6659,7 +6845,7 @@ def build_export_page(parent, root, go_home):
             APP_NAME, f"{os.path.basename(out)} already exists.\nReplace?"
         ):
             return
-        lines = export_order_lines(state["table"], state["shown"])
+        lines = export_order_lines(state["table"], order_rows())
         try:
             write_order(lines, out)
         except PermissionError:
@@ -6679,7 +6865,7 @@ def build_export_page(parent, root, go_home):
         table = state["table"]
         if table is None:
             reason = "Choose the exported file"
-        elif not export_order_lines(table, state["shown"]):
+        elif not export_order_lines(table, order_rows()):
             reason = "Give at least one listed item an order quantity"
         elif not out_var.get().strip():
             reason = "Choose where to save the order file"
