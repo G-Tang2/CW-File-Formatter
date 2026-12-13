@@ -3560,6 +3560,18 @@ class CellEditor:
         if self.entry is not None and self.tree.bbox(*self.cell) != self.box:
             self.close()
 
+    def _place(self, entry, column, box):
+        """Put the entry over a cell's box: between its − and + buttons, if it has them
+        (a CanvasList's stepper column), so they can still be pressed while typing."""
+        tree = self.tree
+        x, y, w, h = box
+        if column == getattr(tree, "stepper", None):
+            rh = tree.row_height()
+            if w >= 3 * rh:  # wide enough that the buttons are drawn
+                x, w = x + rh, w - 2 * rh
+        left = max(x, 0)
+        entry.place(x=left, y=y, width=min(x + w, tree.winfo_width()) - left, height=h)
+
     def follow(self):
         """After the list scrolls: move the entry with its cell, or close it if the cell
         is out of sight."""
@@ -3576,9 +3588,7 @@ class CellEditor:
             self.close()
             return
         if box != self.box:
-            x, y, w, h = box
-            left = max(x, 0)
-            self.entry.place(x=left, y=y, width=min(x + w, tree.winfo_width()) - left, height=h)
+            self._place(self.entry, self.cell[1], box)
             self.box = box
 
     def open(self, iid, column, text):
@@ -3598,8 +3608,6 @@ class CellEditor:
             bbox = tree.bbox(iid, column)
         if not bbox:
             return  # scrolled out of sight sideways
-        x, y, w, h = bbox
-        left = max(x, 0)
         var = tk.StringVar(tree, value=text)
         # A coloured box with a thick accent border, so the cell being changed stands out
         colors = getattr(tree._root(), "colors", LIGHT)
@@ -3620,7 +3628,7 @@ class CellEditor:
                     self.on_type(iid, column, var.get().strip())
 
             var.trace_add("write", typed)
-        entry.place(x=left, y=y, width=min(x + w, tree.winfo_width()) - left, height=h)
+        self._place(entry, column, bbox)
         self.entry, self.cell, self.box = entry, (iid, column), bbox
 
         def done(apply):
