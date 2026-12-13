@@ -123,7 +123,7 @@ from dataclasses import dataclass, field
 
 TARGET_HEADER = "PLU"
 APP_NAME = "CW File Formatter"
-APP_VERSION = "2026.12.11"
+APP_VERSION = "2026.12.13"
 ICON_FILE = "icon.ico"
 
 
