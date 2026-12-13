@@ -6481,9 +6481,17 @@ def build_export_page(parent, root, go_home):
         return None
 
     def can_step(iid, direction):
-        """+ always; − only while the quantity stays above 0."""
-        item = state["table"].items[int(iid)]
-        return direction > 0 or (item.qty or 0) - lock_step(item.lock) > 0
+        """+ always; − only while the quantity stays above 0. While the row's quantity is
+        being typed, the typed value counts (a click applies it first); neither when it
+        isn't a whole number, as it can't be applied."""
+        table = state["table"]
+        item = table.items[int(iid)]
+        qty = item.qty
+        if editor.entry is not None and editor.cell[0] == iid:
+            qty, _, problem = check(item, table.qty, editor.entry.get().strip())
+            if problem:
+                return False
+        return direction > 0 or (qty or 0) - lock_step(item.lock) > 0
 
     def file_qty(item):
         """The Order Quantity in the item's exported file, or None if it had none (no
