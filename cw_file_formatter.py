@@ -98,7 +98,7 @@ Order from export
   (with its row count) shows only that file's rows in one click (clicked again, all
   files'); the tick box at its left end (or Ctrl+click) adds or takes away that file, and
   All files shows them all.
-  Right-clicking a row offers Show only <its file> too. The order file is named
+  The order file is named
   after the files it orders from, beside the first: <name 1>+<name 2>_ORDER.csv. A PLU in more than one row (e.g. in two of the files)
   is written once, with the quantities added up.
 
@@ -7284,13 +7284,6 @@ def build_export_page(parent, root, go_home):
             menu.add_command(label=f"Delete {rows(kept)}", command=delete_row)
         if deleted:
             menu.add_command(label=f"Restore {rows(deleted)}", command=restore_rows)
-        source = state["table"].items[int(iid)].source
-        if len(state["paths"]) > 1:  # this row's file alone, through the Files filter
-            menu.add_separator()
-            menu.add_command(
-                label=f"Show only {state['labels'][source]}",
-                command=lambda: show_only_file(source),
-            )
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
