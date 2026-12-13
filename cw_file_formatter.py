@@ -7066,23 +7066,26 @@ def build_export_page(parent, root, go_home):
 
     def step_qty(iid, direction):
         """− or +: change an item's Order Quantity by one Multiple Lock (by 1 if none),
-        never down to 0."""
+        never down to 0. If its quantity was being typed, the typed value is applied
+        first, and the editor stays open on it with the new quantity."""
         table = state["table"]
+        editing = editor.entry is not None and editor.cell[0] == iid
         if table is None or not tree.exists(iid) or not editor.close():
             return
         idx = int(iid)
         item = table.items[idx]
         qty = (item.qty or 0) + direction * lock_step(item.lock)
-        if qty <= 0:
-            return
-        step = []
-        set_qty(idx, qty, step)
-        state["undo"].append(step)
-        hint()
-        update_totals()
+        if qty > 0:
+            step = []
+            set_qty(idx, qty, step)
+            state["undo"].append(step)
+            hint()
+            update_totals()
         tree.selection_set(iid)
         tree.focus(iid)
         tree.focus_set()
+        if editing:
+            start_edit(idx)
 
     def on_step_key(direction):
         row = tree.focus()
