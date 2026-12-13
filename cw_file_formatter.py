@@ -79,7 +79,18 @@ Order from export
   Quantity and Days On Hand columns are added if the file has none. The items that
   pass the search and supplier filter, aren't deleted and have an order quantity
   above 0 are written to a two-column CSV (PLU, QTY), no header row, saved next to
-  the export as <name>_ORDER.csv.
+  the export as <name>_ORDER.csv. An export from My Retail Manager names its order above
+  the headings ('Order: 5079 A5 Draft'); the order's name is then used in place of the
+  file's on the page and in the order file's name (5079 A5 Draft_ORDER.csv). If a needed
+  column is missing, the message names it and says how to add it in My Retail Manager.
+  Real Cost, which My Retail Manager's Import Order can also take, is left out.
+  With a Supplier column, one supplier is shown at a time, since My Retail Manager
+  sends each order to one supplier: SI (Sigma) to begin with, then WH (Warehouse), then
+  Direct (every other supplier together), and under it each direct supplier on its own.
+  Saving Direct writes a file for each of its suppliers: <name>_LO_ORDER.csv,
+  <name>_PL_ORDER.csv ... A supplier code ending in dots counts as the same supplier
+  without them ('VH..' is VH), for now. Closing with changes not saved to a supplier not shown asks
+  whether to close anyway.
   More than one exported file can be open: Browse… picks one or more, Add… (or
   dropping files on the window) opens more beside those open, keeping the changes.
   All their rows are listed together, under every column any of them has, with a
@@ -169,6 +180,14 @@ def remembered_dir(key):
 
 class ExtractError(Exception):
     pass
+
+
+class MissingColumnsError(ExtractError):
+    """A header row was found, but without some of the columns needed (missing)."""
+
+    def __init__(self, message, missing):
+        super().__init__(message)
+        self.missing = missing
 
 
 def _cell_to_str(value):
@@ -430,10 +449,21 @@ def find_header_row(rows, wanted, optional=(), source="file"):
     optional are added when the header row has them.
     """
     keys = {name: _header_key(name) for name in (*wanted, *optional)}
+    best = []  # the wanted headings the closest row has, if it has two or more
     for ri, row in enumerate(rows):
         cells = [_header_key(c) for c in row]
         if all(keys[name] in cells for name in wanted):
             return ri, {name: cells.index(key) for name, key in keys.items() if key in cells}
+        has = [name for name in wanted if keys[name] in cells]
+        if len(has) >= 2 and len(has) > len(best):
+            best = has
+    if best:  # a header row, but some columns aren't in it
+        missing = [name for name in wanted if name not in best]
+        names = " or ".join(f"'{n}'" for n in missing)
+        raise MissingColumnsError(
+            f"The header row in the {source} has no {names} "
+            f"column{'s' if len(missing) > 1 else ''}.", missing
+        )
     names = ", ".join(f"'{n}'" for n in wanted)
     raise ExtractError(f"No header row with the columns {names} was found in the {source}.")
 
@@ -1212,6 +1242,7 @@ class ExportTable:
     cost: int = None  # the Unit Cost column, if the file has one
     on_order_out: int = 0  # rows left out because On Order isn't 0
     names: list = field(default_factory=list)  # per column: its EXPORT_COLUMNS name or FILE_HEADER
+    order: str = ""  # the order exported ('5079 A5 Draft'), from 'Order: ...' above the headers
 
     @property
     def inputs(self):
@@ -1223,6 +1254,27 @@ class ExportTable:
         qty = "" if item.qty is None else str(item.qty)
         item.days = days_on_hand(qty, *(item.cells[c] for c in self.inputs))
         item.cells[self.days] = "" if item.days is None else str(item.days)
+
+
+def export_order_name(rows):
+    """The order an export is of, from the 'Order: 5079 A5 Draft' line My Retail Manager
+    puts above the headings: '5079 A5 Draft'. "" if there is none."""
+    for row in rows:
+        for cell in row:
+            match = re.match(r"\s*Order\s*:\s*(\S.*)", str(cell), re.I | re.S)
+            if match:
+                return _one_line(match.group(1))
+    return ""
+
+
+def export_file_labels(paths, orders):
+    """What each open export is called on the page: its order's name (see
+    export_order_name), else its file name without the extension. An order open from
+    more than one file gets the file name added: '5079 A5 Draft (ExportView (1))'."""
+    stems = [os.path.splitext(os.path.basename(p))[0] for p in paths]
+    labels = [order or stem for order, stem in zip(orders, stems)]
+    return [f"{label} ({stem})" if order and labels.count(label) > 1 else label
+            for label, order, stem in zip(labels, orders, stems)]
 
 
 def parse_export_rows(rows, source="file"):
@@ -1238,10 +1290,20 @@ def parse_export_rows(rows, source="file"):
     """
     if not any(any(str(c).strip() for c in r) for r in rows):
         raise ExtractError(f"The {source} is empty.")
-    ri, found = find_header_row(
-        rows, EXPORT_HEADERS, (ORDER_QTY_HEADER, DAYS_ON_HAND_HEADER), source
-    )
+    try:
+        ri, found = find_header_row(
+            rows, EXPORT_HEADERS, (ORDER_QTY_HEADER, DAYS_ON_HAND_HEADER), source
+        )
+    except MissingColumnsError as e:
+        # The order grid exported only the columns showing in My Retail Manager
+        them = "it" if len(e.missing) == 1 else "them"
+        raise MissingColumnsError(
+            f"{e}\n\nIn My Retail Manager, add {' and '.join(e.missing)} to the order's "
+            f"columns, then use Save Column Settings so every export has {them}. "
+            f"Export the order again and open the new file.", e.missing,
+        ) from None
     header = rows[ri]
+    order = export_order_name(rows[:ri])
     body = [
         r for r in rows[ri + 1:]
         if _plu_key(_cell(r, found[TARGET_HEADER])) not in ("", TARGET_HEADER)
@@ -1289,7 +1351,8 @@ def parse_export_rows(rows, source="file"):
         key = _header_key(name)
         return keys.index(key) if key in keys else None
 
-    table = ExportTable(headers, [], plu, qty, days, soh, on_order, exp, added=added)
+    table = ExportTable(headers, [], plu, qty, days, soh, on_order, exp, added=added,
+                        order=order)
     table.names = [name for name, _ in kept]
     table.lock, table.facings = lock, at(FACINGS_HEADER)
     table.supplier = optional(EXPORT_SUPPLIER_HEADER)
@@ -1335,11 +1398,12 @@ def parse_export_rows(rows, source="file"):
 FILE_HEADER = "File"  # the column naming each row's file, when more than one is open
 
 
-def merge_export_tables(tables, files):
+def merge_export_tables(tables, files, file_labels=None):
     """One ExportTable of the items of tables (each read by parse_export_rows, or merged
     before), in order, under every column any of them has, in EXPORT_COLUMNS order. A
     cell under a column its own table hasn't got is blank. With more than one file a
-    File column at the end names the file each item is from: item.source indexes files.
+    File column at the end names the file each item is from: item.source indexes files,
+    and file_labels (see export_file_labels), if given, are what the column says for each.
 
     The items are the tables' own, their cells rearranged, so changes made to them stay.
     """
@@ -1350,7 +1414,7 @@ def merge_export_tables(tables, files):
     for t in tables:
         for name, label in zip(t.names, t.headers):
             labels.setdefault(name, label)
-    stems = [os.path.splitext(os.path.basename(f))[0] for f in files]
+    stems = file_labels or [os.path.splitext(os.path.basename(f))[0] for f in files]
     items = []
     for t in tables:
         where = {name: n for n, name in enumerate(t.names)}
@@ -1388,6 +1452,10 @@ def export_order_lines(table, indexes=None):
     """The (PLU, QTY) rows of the order: items with an order quantity above 0 that weren't
     deleted; only those at indexes (e.g. the ones the filters show), if given.
 
+    My Retail Manager's Import Order also takes a third column, Real Cost, but it is left
+    out on purpose: exports have Unit Costs of 0, which would give the imported order
+    items costing $0 (or 'Unable to set real cost' errors). The supplier's costs apply.
+
     A PLU in more than one row (e.g. in two of the files open; PLUs match ignoring
     leading zeros) is written once, at its first row, with their quantities added up.
     """
@@ -1400,21 +1468,90 @@ def export_order_lines(table, indexes=None):
     return [(plu, _format_qty(round(qty, 6))) for plu, qty in totals.values()]
 
 
-def default_export_order_path(path, suppliers=(), others=()):
+# Suppliers on the export page: these first, each on its own, in this order; every other
+# supplier is a direct one, under DIRECT_SUPPLIERS
+EXPORT_MAIN_SUPPLIERS = (("SI", "Sigma"), ("WH", "Warehouse"))
+DIRECT_SUPPLIERS = "Direct"
+NO_SUPPLIER_LABEL = "(no supplier)"
+
+
+def export_supplier_key(name):
+    """supplier_key for an export's Supplier column, which treats a code ending in dots
+    as the same supplier as without them: 'VH..' -> 'VH'. Not yet confirmed that My
+    Retail Manager's 'VH..' is VH (it may be another supplier cut short); kept together
+    for now."""
+    return supplier_key(name).rstrip(". ") or NO_SUPPLIER_NAME
+
+
+def supplier_choices(names):
+    """The Supplier filter's choices for the supplier names in an export: [(text,
+    {names it shows})]. SI (Sigma), then WH (Warehouse), then Direct: every other supplier
+    together, followed by each of them on its own, indented. Only suppliers the export
+    has are offered; the first choice is the one shown to begin with."""
+    names = set(names)
+    main = {code for code, _ in EXPORT_MAIN_SUPPLIERS}
+    choices = []
+    for code, full in EXPORT_MAIN_SUPPLIERS:
+        these = {n for n in names if export_supplier_key(n) == code}
+        if these:
+            choices.append((f"{code} ({full})", these))
+    direct = {}  # supplier key -> its names, e.g. 'LO' -> {'LO', 'lo'}
+    for n in names:
+        if export_supplier_key(n) not in main:
+            direct.setdefault(export_supplier_key(n), set()).add(n)
+    if direct:
+        choices.append((DIRECT_SUPPLIERS, set().union(*direct.values())))
+        for key in sorted(direct, key=lambda k: (k == NO_SUPPLIER_NAME, _natural_key(k))):
+            label = NO_SUPPLIER_LABEL if key == NO_SUPPLIER_NAME else key
+            choices.append((f"      {label}", direct[key]))
+    return choices
+
+
+def supplier_order_paths(out, suppliers):
+    """One order file for each supplier, from the name chosen for them together:
+    'A5_DIRECT_ORDER.csv' with ['LO', 'PL'] -> ['A5_LO_ORDER.csv', 'A5_PL_ORDER.csv'].
+    A name without _DIRECT_ gets the supplier added at its end: 'mine.csv' ->
+    'mine_LO.csv'. Suppliers whose names are the same in a file name ('VH' and 'VH..',
+    whose dots Windows drops) get -2, -3 ... added, so no file is written over."""
+    stem, ext = os.path.splitext(out)
+    tag = f"_{supplier_key(DIRECT_SUPPLIERS)}"
+    paths, used = [], set()
+    for s in suppliers:
+        base = _file_name_part(supplier_key(s)) or "-"
+        part, n = base, 1
+        while part.casefold() in used:
+            n += 1
+            part = f"{base}-{n}"
+        used.add(part.casefold())
+        if tag + "_" in os.path.basename(stem) + "_":
+            head, _, tail = stem.rpartition(tag)  # tail: '_ORDER', or '' at the end
+            paths.append(f"{head}_{part}{tail}{ext}")
+        else:
+            paths.append(f"{stem}_{part}{ext}")
+    return paths
+
+
+def _file_name_part(text):
+    """text with the characters Windows doesn't allow in file names made '-'."""
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", text).strip(" .")
+
+
+def default_export_order_path(path, suppliers=(), others=(), names=None):
     """'Aisle 5.xlsx' -> 'Aisle 5_ORDER.csv'; with suppliers ['SI', 'WH'] ->
     'Aisle 5_SI-WH_ORDER.csv'. With the other files the order is from, others
     ['Aisle 6.xlsx'] -> 'Aisle 5+Aisle 6_ORDER.csv', beside the first; with so many
-    that the name gets too long, 'Aisle 5+7 more_ORDER.csv'."""
-    names = sorted({supplier_key(s) for s in suppliers if s.strip()}, key=_natural_key)
-    # Characters Windows doesn't allow in file names
-    tag = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", "-".join(names)).strip(" .")
-    stem = os.path.splitext(path)[0]
-    if others:
-        first = os.path.basename(stem)
-        joined = "+".join([first, *(os.path.splitext(os.path.basename(p))[0] for p in others)])
-        if len(joined) > 120:  # Windows paths can't be much longer
-            joined = f"{first}+{len(others)} more"
-        stem = os.path.join(os.path.dirname(stem), joined)
+    that the name gets too long, 'Aisle 5+7 more_ORDER.csv'.
+
+    names, if given, are said in place of the file names of path and others, e.g. the
+    orders exported: ['5079 A5 Draft'] -> '5079 A5 Draft_ORDER.csv' beside path."""
+    tags = sorted({supplier_key(s) for s in suppliers if s.strip()}, key=_natural_key)
+    tag = _file_name_part("-".join(tags))
+    stems = [os.path.splitext(os.path.basename(p))[0] for p in (path, *others)]
+    stems = [_file_name_part(n) or stem for n, stem in zip(names or stems, stems)]
+    joined = "+".join(stems)
+    if others and len(joined) > 120:  # Windows paths can't be much longer
+        joined = f"{stems[0]}+{len(others)} more"
+    stem = os.path.join(os.path.dirname(path), joined)
     return stem + (f"_{tag}" if tag else "") + "_ORDER.csv"
 
 
@@ -6098,6 +6235,11 @@ def build_export_page(parent, root, go_home):
         "table": None, "auto_out": "",
         "paths": [],  # the files open, in the order opened: item.source indexes them
         "added": [],  # per file: the columns it didn't have, which were added
+        "orders": [],  # per file: the order exported ('5079 A5 Draft'), "" if not known
+        "labels": [],  # per file: what it is called on the page, see export_file_labels
+        # The Supplier filter's choices: text -> the supplier names it shows (see
+        # supplier_choices); empty when the files have no Supplier column
+        "suppliers": {},
         "file_on": [],  # per file: a BooleanVar, whether the Files filter shows its rows
         # Indexes of the items listed, in display order: those that pass the search and
         # the supplier filter, and the deleted ones too if they are shown
@@ -6171,8 +6313,9 @@ def build_export_page(parent, root, go_home):
         return [v.get() for v in state["file_on"]]
 
     def chip_label(n):
-        """A file's chip: its name without .xlsx, and how many rows it has."""
-        name = os.path.splitext(os.path.basename(state["paths"][n]))[0]
+        """A file's chip: its order's name (else its file name without .xlsx), and how
+        many rows it has."""
+        name = state["labels"][n]
         if len(name) > 32:
             name = name[:31] + "…"
         rows = sum(1 for i in state["table"].items if i.source == n and not i.left_out)
@@ -6697,9 +6840,9 @@ def build_export_page(parent, root, go_home):
         table = state["table"]
         if not state["file_on"][item.source].get():
             return False
-        supplier = supplier_var.get()
-        if (table.supplier is not None and supplier != ALL_SUPPLIERS
-                and item.cells[table.supplier] != supplier):
+        chosen = state["suppliers"].get(supplier_var.get())
+        if (table.supplier is not None and chosen is not None
+                and item.cells[table.supplier] not in chosen):
             return False
         text = " ".join(item.cells).upper()
         return all(word in text for word in search_var.get().upper().split())
@@ -6785,14 +6928,17 @@ def build_export_page(parent, root, go_home):
         table, paths = state["table"], state["paths"]
         used = sorted({i.source for i in ordered}) or [
             n for n, var in enumerate(state["file_on"]) if var.get()] or [0]
-        if supplier_var.get() != ALL_SUPPLIERS:
-            suppliers = [supplier_var.get()]
-        elif table.supplier is not None:
-            suppliers = list({i.cells[table.supplier] for i in ordered if not i.deleted})
-        else:
+        chosen = state["suppliers"].get(supplier_var.get())
+        if table.supplier is None or chosen is None:
             suppliers = []
+        else:  # Direct with more than one supplier: a file each, see save
+            keys = ({export_supplier_key(i.cells[table.supplier]) for i in ordered}
+                    or {export_supplier_key(n) for n in chosen})
+            suppliers = list(keys) if len(keys) == 1 else [DIRECT_SUPPLIERS]
+        orders = state["orders"]
         suggested = os.path.normpath(default_export_order_path(
-            paths[used[0]], suppliers, [paths[n] for n in used[1:]]))
+            paths[used[0]], suppliers, [paths[n] for n in used[1:]],
+            [orders[n] for n in used]))
         if not out_var.get().strip() or out_var.get().strip() == state["auto_out"]:
             state["auto_out"] = suggested
             out_var.set(suggested)
@@ -7134,7 +7280,7 @@ def build_export_page(parent, root, go_home):
         if len(state["paths"]) > 1:  # this row's file alone, through the Files filter
             menu.add_separator()
             menu.add_command(
-                label=f"Show only {os.path.basename(state['paths'][source])}",
+                label=f"Show only {state['labels'][source]}",
                 command=lambda: show_only_file(source),
             )
         try:
@@ -7160,6 +7306,19 @@ def build_export_page(parent, root, go_home):
         editor.close()
         if not unsaved():
             return True
+        table = state["table"]
+        others = sorted({  # suppliers not shown with changes not saved: Save can't do them
+            export_supplier_key(table.items[n].cells[table.supplier])
+            for n, (now, before) in enumerate(zip(order_state(), state["saved"]))
+            if now != before and not matches(table.items[n])
+        }, key=_natural_key) if table.supplier is not None else []
+        if others:
+            return messagebox.askyesno(
+                APP_NAME, f"The order{'s' if len(others) > 1 else ''} for {', '.join(others)} "
+                          f"on the Order from export page "
+                          f"have changes that haven't been saved.\nClose anyway?",
+                icon="warning",
+            )
         answer = messagebox.askyesnocancel(
             APP_NAME, "The order on the Order from export page has changes that haven't "
                       "been saved.\nSave it before closing?",
@@ -7218,8 +7377,11 @@ def build_export_page(parent, root, go_home):
         if old is not None and state["sort"][0] is not None:
             sort_name = old.names[state["sort"][0]]
         saved = state["saved"] if old is not None else ()
-        table = merge_export_tables([*([old] if old else []), *(t for _, t in read)], files)
-        state.update(table=table, paths=files)
+        orders = [*(state["orders"] if old else []), *(t.order for _, t in read)]
+        labels = export_file_labels(files, orders)
+        table = merge_export_tables([*([old] if old else []), *(t for _, t in read)], files,
+                                    labels)
+        state.update(table=table, paths=files, orders=orders, labels=labels)
         state["added"] = [*(state["added"] if old else []), *(t.added for _, t in read)]
         state["file_on"] = [*(state["file_on"] if old else []),
                             *(tk.BooleanVar(value=True) for _ in read)]
@@ -7234,14 +7396,16 @@ def build_export_page(parent, root, go_home):
         in_var.set(files[0] if len(files) == 1 else "; ".join(map(os.path.basename, files)))
         setup_columns()
         update_files()
-        names = []
         if table.supplier is None:
+            state["suppliers"] = {}
             supplier_box.configure(values=(ALL_SUPPLIERS,), state="disabled")
-        else:
-            names = sorted({i.cells[table.supplier] for i in table.items} - {""}, key=_natural_key)
-            supplier_box.configure(values=(ALL_SUPPLIERS, *names), state="readonly")
-        if old is None or supplier_var.get() not in (ALL_SUPPLIERS, *names):
             supplier_var.set(ALL_SUPPLIERS)
+        else:  # one supplier, or Direct, at a time: SI to begin with
+            choices = supplier_choices(i.cells[table.supplier] for i in table.items)
+            state["suppliers"] = dict(choices)
+            supplier_box.configure(values=[text for text, _ in choices], state="readonly")
+            if old is None or supplier_var.get() not in state["suppliers"]:
+                supplier_var.set(choices[0][0])
         if old is None:
             search_var.set("")  # refreshes the list
         else:
@@ -7281,8 +7445,24 @@ def build_export_page(parent, root, go_home):
     out_var.trace_add("write", lambda *_: None if out_entry.focus_get() is out_entry else _show_end(out_entry))
     out_var.trace_add("write", lambda *_: update_ready())
 
+    def supplier_orders():
+        """The order shown, by supplier: [(supplier key, its PLU, QTY lines)], those with
+        something to order. One entry (key None) when the files have no Supplier column.
+        My Retail Manager sends an order to one supplier, so each gets its own file."""
+        table, rows = state["table"], order_rows()
+        if table.supplier is None:
+            return [(None, export_order_lines(table, rows))]
+        by_supplier = {}
+        for n in rows:
+            key = export_supplier_key(table.items[n].cells[table.supplier])
+            by_supplier.setdefault(key, []).append(n)
+        orders = [(key, export_order_lines(table, by_supplier[key]))
+                  for key in sorted(by_supplier, key=_natural_key)]
+        return [(key, lines) for key, lines in orders if lines]
+
     def save(quiet=False):
-        """Write the order file. True if it was written. quiet: no dialog after (the
+        """Write the order file, or with more than one supplier shown (Direct) a file for
+        each, see supplier_order_paths. True if written. quiet: no dialog after (the
         window is closing)."""
         if not editor.close() or update_ready():
             if quiet and update_ready():  # nothing to save, or nowhere: say why
@@ -7292,33 +7472,53 @@ def build_export_page(parent, root, go_home):
         if os.path.splitext(out)[1].lower() != ".csv":
             out += ".csv"
             out_var.set(out)
-        if any(same_file(out, p) for p in state["paths"]):
+        orders = supplier_orders()
+        outs = [out] if len(orders) == 1 else supplier_order_paths(out, [k for k, _ in orders])
+        if any(same_file(o, p) for o in outs for p in state["paths"]):
             messagebox.showerror(APP_NAME, "The order file can't be one of the exported files.")
             return False
-        if os.path.exists(out) and not messagebox.askyesno(
-            APP_NAME, f"{os.path.basename(out)} already exists.\nReplace?"
+        there = [os.path.basename(o) for o in outs if os.path.exists(o)]
+        if there and not messagebox.askyesno(
+            APP_NAME, f"{', '.join(there)} already exist{'s' if len(there) == 1 else ''}."
+                      f"\nReplace {'it' if len(there) == 1 else 'them'}?"
         ):
             return False
-        lines = export_order_lines(state["table"], order_rows())
-        try:
-            write_order(lines, out)
-        except PermissionError:
-            messagebox.showerror(APP_NAME, "Could not write the order file.\nIs it open in Excel?")
+        written = []
+        for o, (_, lines) in zip(outs, orders):
+            try:
+                write_order(lines, o)
+            except PermissionError:
+                error = f"Could not write {os.path.basename(o)}.\nIs it open in Excel?"
+            except Exception as e:  # noqa: BLE001
+                error = f"Unexpected error writing {os.path.basename(o)}:\n{e}"
+            else:
+                written.append(o)
+                continue
+            if written:
+                error += "\n\nWritten before it: " + ", ".join(map(os.path.basename, written))
+            messagebox.showerror(APP_NAME, error)
             return False
-        except Exception as e:  # noqa: BLE001
-            messagebox.showerror(APP_NAME, f"Unexpected error:\n{e}")
-            return False
-        state["saved"] = order_state()
+        # Saved: the items of the supplier(s) shown, so changes to others' are still told of
+        shown = {n for n, item in enumerate(state["table"].items) if matches(item)}
+        state["saved"] = tuple(now if n in shown else before for n, (now, before) in
+                               enumerate(zip(order_state(), state["saved"])))
         if quiet:
             return True
+        count = sum(len(lines) for _, lines in orders)
         rows = sum(1 for n in order_rows() if (state["table"].items[n].qty or 0) > 0)
         combined = ""
-        if rows > len(lines):  # a PLU in more than one row is written once
+        if rows > count:  # a PLU in more than one row is written once
             combined = (f"\n{rows:,} rows, with PLUs in more than one row written once "
                         f"with their quantities added up.")
+        if len(outs) == 1:
+            message = f"{out}\n{_plural(count, 'item')} to order.{combined}"
+        else:
+            message = (f"A file for each supplier, in {os.path.dirname(out)}:\n"
+                       + "\n".join(f"{os.path.basename(o)}  ·  {_plural(len(lines), 'item')}"
+                                   for o, (_, lines) in zip(outs, orders)) + combined)
         _result_dialog(
-            root, "Order saved", f"{out}\n{_plural(len(lines), 'item')} to order.{combined}",
-            [("Open folder", lambda: subprocess.Popen(["explorer", "/select,", out]))],
+            root, "Order saved", message,
+            [("Open folder", lambda: subprocess.Popen(["explorer", "/select,", outs[0]]))],
         )
         return True
 
